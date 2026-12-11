@@ -43,8 +43,45 @@
         return api('POST', `/api/roles/${encodeURIComponent(payload.id || '')}/archive`, {});
       case 'role_rename':
         return api('POST', `/api/roles/${encodeURIComponent(payload.id || '')}/rename`, { new_name: payload.new_name || '' });
+      case 'team_pool_list':
+        return api('GET', '/api/team/pool');
+      case 'role_team_preview':
+        return api('GET', `/api/roles/${encodeURIComponent(payload.id || '')}/team-preview`);
+      case 'role_team_publish':
+        return api('POST', `/api/roles/${encodeURIComponent(payload.id || '')}/publish-team`, payload);
+      case 'repo_analyze':
+        return api('POST', '/api/repo/analyze', { url: payload.url || '' });
+      case 'repo_create':
+        return api('POST', '/api/repo/create', payload);
+      case 'ideas_list':
+        return api('GET', '/api/ideas');
+      case 'idea_add':
+        return api('POST', '/api/ideas', { content: payload.content || '', tag: payload.tag || '交互' });
+      case 'idea_update':
+        return api('POST', `/api/ideas/${encodeURIComponent(payload.id || '')}/update`, payload);
+      case 'idea_delete':
+        return api('POST', `/api/ideas/${encodeURIComponent(payload.id || '')}/delete`, {});
+      case 'insights_get': {
+        const d = payload.days !== undefined ? payload.days : 30;
+        const r = payload.refresh ? '1' : '0';
+        return api('GET', `/api/insights?days=${encodeURIComponent(String(d))}&refresh=${r}`);
+      }
+      case 'role_event_record':
+        return api('POST', '/api/events', {
+          role_id: payload.role_id || '',
+          type: payload.type || '',
+          meta: payload.meta || {},
+        });
       case 'role_avatar_gen':
         return api('POST', `/api/roles/${encodeURIComponent(payload.id || '')}/avatar`, { prompt: payload.prompt || '' });
+      case 'avatar_generate_draft':
+        return api('POST', '/api/avatars/generate', {
+          name: payload.name || '',
+          summary: payload.summary || '',
+          scenarios: payload.scenarios || '',
+          values: payload.values || '',
+          prompt: payload.prompt || '',
+        });
       case 'avatars_sync':
         return api('POST', '/api/avatars/sync', { force: Boolean(payload.force) });
       case 'avatars_status':

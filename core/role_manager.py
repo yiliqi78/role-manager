@@ -17,6 +17,7 @@ sys.path.insert(0, str(CORE_DIR))
 
 import avatar_gen
 import role_api
+import role_insights
 import role_store
 
 PLIST_LABEL = "com.rolemanager.daemon"
@@ -104,7 +105,7 @@ def cmd_status(_args: argparse.Namespace) -> None:
     print(f"配置文件：{cfg_p} ({'已存在' if cfg_p.exists() else '未初始化'})")
     print(f"角色目录：{data['agents_dir'] or '（未配置）'}")
     print(
-        f"角色概览：现役 {c['active']} 个（原生 {c['native']} / 外挂软链 {c['symlink']} / 轻外壳 {c['shell']}），已归档 {c['archived']} 个，待关注 {c['warnings']} 个"
+        f"角色概览：现役 {c['active']} 个（原生 {c['native']} / 项目 {c.get('project', 0)} / 外部 {c.get('external', c['symlink'] + c['shell'])}），已归档 {c['archived']} 个，待关注 {c['warnings']} 个"
     )
     if api_p.exists():
         info = json.loads(api_p.read_text(encoding="utf-8"))
@@ -146,6 +147,32 @@ def cmd_wish(args: argparse.Namespace) -> None:
         print(res.get("error"), file=sys.stderr)
         sys.exit(1)
     print(f"已写入 {args.name}/WISH.md（未关闭条目：{res['wish']['open']}）")
+
+
+def cmd_insights(args: argparse.Namespace) -> None:
+    report = role_insights.compute_insights(days=args.days, force_refresh=args.refresh)
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return
+    s = report["summary"]
+    win = f"近 {report['window_days']} 天" if report["window_days"] else "全部历史"
+    print(
+        f"角色洞察（{win}，耗时 {report['scan_ms']} ms）："
+        f"现役 {s['active_roles']} 个 / 活跃 {s['used_roles']} 个 / 未调用 {s['idle_roles']} 个 / 总调用 {s['total_calls']} 次"
+    )
+    sc = report["sources"]["scanned"]
+    mc = report["sources"]["matched"]
+    print(
+        f"日志来源：AGY {mc['antigravity']}/{sc['antigravity']} · Claude {mc['claude']}/{sc['claude']} · "
+        f"Codex {mc['codex']}/{sc['codex']} · 面板 {mc['role_manager']}（过滤批量会话 {report['sources']['filtered_bulk_sessions']} 场）"
+    )
+    for r in report["roles"]:
+        tags = f" [{', '.join(t['label'] for t in r['status_tags'])}]" if r["status_tags"] else ""
+        print(
+            f"- {r['name']}：{r['calls_window']} 次（历史 {r['calls_total']}）| "
+            f"均 {r['avg_turns']} 轮 · {role_insights._fmt_tokens(r['avg_tokens'])} tok · "
+            f"缓存 {r['cache_hit_rate']}% · 报错 {r['tool_error_rate']}%{tags}"
+        )
 
 
 def cmd_open_ui(_args: argparse.Namespace) -> None:
@@ -238,6 +265,12 @@ def main() -> None:
 
     p_ui = sub.add_parser("open-ui", help="在浏览器中打开独立网页端")
     p_ui.set_defaults(func=cmd_open_ui)
+
+    p_ins = sub.add_parser("insights", help="统计三端角色调用频次与性能洞察")
+    p_ins.add_argument("--days", type=int, default=30, choices=[0, 7, 30, 90], help="统计窗口天数（0 表示全部历史）")
+    p_ins.add_argument("--refresh", action="store_true", help="忽略缓存全量重扫")
+    p_ins.add_argument("--json", action="store_true")
+    p_ins.set_defaults(func=cmd_insights)
 
     p_av = sub.add_parser("avatar", help="批量或单张生成角色头像")
     av_sub = p_av.add_subparsers(dest="avatar_cmd", required=True)

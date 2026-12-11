@@ -38,9 +38,19 @@ TEMPLATE_MAP = {
 
 KEY_FILES_ORDER = [
     "identity.md",
-    "SOUL.md",
+    "MILESTONES.md",
+    "runtime/board-data.json",
+    "TIMELINE.md",
     "MEMORY.md",
+    "space/memory/MEMORY.md",
+    "SOUL.md",
+    "space/SOUL.md",
     "WISH.md",
+    "@project/_总览.md",
+    "@project/_复盘与演进档案.md",
+    "@project/_项目经理报到口径.md",
+    "@project/00_全局信息地图.md",
+    "@project/_合同和收款清单.md",
     "repo-plug.json",
     "harness-coupling.md",
     "capabilities.md",
@@ -49,6 +59,26 @@ KEY_FILES_ORDER = [
     "README.md",
     "slots/_清单.md",
 ]
+
+PROJECT_ROOT_FILES = (
+    "_总览.md",
+    "_复盘与演进档案.md",
+    "_项目经理报到口径.md",
+    "00_全局信息地图.md",
+    "_合同和收款清单.md",
+    "00_局势/总局势.md",
+    "00_局势/待决定.md",
+    "00_局势/缺口.md",
+    "当前状态.md",
+)
+
+SKIP_SCAN_DIRS = {
+    ".git",
+    "node_modules",
+    "__pycache__",
+    ".venv",
+    "venv",
+}
 
 
 def data_dir() -> Path:
@@ -73,6 +103,17 @@ def default_config() -> dict[str, Any]:
         "registry_file": "",
         "archive_dir": "",
         "extra_roots": [],
+        "projects": [],
+        "project_roots": [],
+        "team_sync": {
+            "pool_dir": "",
+            "github_repo": "",
+            "notify_mode": "lark_bot",
+            "notify_target": "",
+            "webhook_url": "",
+            "lark_script": "~/.lark-cli/fast-send/lark_fast_send.py",
+            "author": "",
+        },
     }
 
 
@@ -88,6 +129,10 @@ def load_config() -> dict[str, Any]:
                     srv = dict(default_config()["server"])
                     srv.update(raw["server"])
                     base["server"] = srv
+                if isinstance(raw.get("team_sync"), dict):
+                    ts = dict(default_config()["team_sync"])
+                    ts.update(raw["team_sync"])
+                    base["team_sync"] = ts
         except Exception:
             pass
     return base
@@ -96,11 +141,17 @@ def load_config() -> dict[str, Any]:
 def save_config(cfg: dict[str, Any]) -> Path:
     p = config_path()
     cur = load_config()
-    for k in ("agents_dir", "registry_file", "archive_dir", "extra_roots"):
+    for k in ("agents_dir", "registry_file", "archive_dir", "extra_roots", "projects", "project_roots"):
         if k in cfg:
             cur[k] = cfg[k]
     if isinstance(cfg.get("server"), dict):
         cur["server"].update(cfg["server"])
+    if isinstance(cfg.get("team_sync"), dict):
+        ts = dict(default_config()["team_sync"])
+        if isinstance(cur.get("team_sync"), dict):
+            ts.update(cur["team_sync"])
+        ts.update(cfg["team_sync"])
+        cur["team_sync"] = ts
     p.write_text(json.dumps(cur, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return p
 
@@ -226,15 +277,25 @@ def _inspect_role_dir(
     reg_map: dict[str, dict[str, Any]],
     root_label: str = "工作区角色",
     archived: bool = False,
+    kind_override: str = "",
+    override_name: str = "",
+    override_triggers: list[str] | None = None,
+    override_summary: str = "",
+    project_root: Path | None = None,
 ) -> dict[str, Any]:
-    name = entry_path.name
+    name = (override_name or entry_path.name).strip()
     is_symlink = entry_path.is_symlink()
     real_dir = entry_path.resolve()
 
     has_identity = (real_dir / "identity.md").exists()
-    has_soul = (real_dir / "SOUL.md").exists()
-    has_memory = (real_dir / "MEMORY.md").exists()
+    soul_path = (real_dir / "SOUL.md") if (real_dir / "SOUL.md").exists() else (real_dir / "space" / "SOUL.md")
+    has_soul = soul_path.exists()
+    memory_path = (real_dir / "MEMORY.md") if (real_dir / "MEMORY.md").exists() else (real_dir / "space" / "memory" / "MEMORY.md")
+    has_memory = memory_path.exists()
+    memory_rel = str(memory_path.relative_to(real_dir)).replace("\\", "/") if has_memory else ""
     has_wish = (real_dir / "WISH.md").exists()
+    has_milestones = (real_dir / "MILESTONES.md").exists() or (real_dir / "runtime" / "board-data.json").exists()
+    has_timeline = (real_dir / "TIMELINE.md").exists()
     has_repo_plug = (real_dir / "repo-plug.json").exists()
     has_coupling = (real_dir / "harness-coupling.md").exists()
     has_slots = (real_dir / "slots").is_dir()
@@ -243,15 +304,22 @@ def _inspect_role_dir(
     has_user_profile = (real_dir / "user-profile.md").exists()
     has_capabilities = (real_dir / "capabilities.md").exists()
 
-    if has_repo_plug or has_coupling:
+    if kind_override == "project":
+        kind = "project"
+        kind_label = "项目经理"
+        category = "project"
+    elif has_repo_plug or has_coupling:
         kind = "shell"
         kind_label = "仓库轻外壳"
+        category = "external"
     elif is_symlink:
         kind = "symlink"
         kind_label = "外挂软链"
+        category = "external"
     else:
         kind = "native"
         kind_label = "原生角色"
+        category = "native"
 
     version = ""
     maintainer = ""
@@ -270,20 +338,24 @@ def _inspect_role_dir(
     if has_repo_plug:
         try:
             rdata = json.loads((real_dir / "repo-plug.json").read_text(encoding="utf-8"))
-            repo_url = str(rdata.get("repo") or rdata.get("repository") or rdata.get("upstream") or "")
+            up = rdata.get("upstream")
+            if isinstance(up, dict):
+                repo_url = str(up.get("url") or up.get("repo") or "")
+            else:
+                repo_url = str(rdata.get("url") or rdata.get("repo") or rdata.get("repository") or (up if isinstance(up, str) else "") or "")
         except Exception:
             pass
 
-    memory_bytes = (real_dir / "MEMORY.md").stat().st_size if has_memory else 0
+    memory_bytes = memory_path.stat().st_size if has_memory else 0
     memory_pct = round(min(999, (memory_bytes / MEMORY_LIMIT_BYTES) * 100), 1) if has_memory else 0.0
     wish_stats = _count_wish_items(real_dir / "WISH.md")
 
-    reg = reg_map.get(name, {})
-    triggers = list(reg.get("triggers") or [])
+    reg = reg_map.get(name, {}) if kind != "project" else {}
+    triggers = list(override_triggers) if override_triggers else list(reg.get("triggers") or [])
     if not triggers:
         triggers = [f"@@{name}"]
 
-    summary = reg.get("summary") or _extract_first_summary(real_dir)
+    summary = override_summary or reg.get("summary") or _extract_first_summary(real_dir)
     display_name = reg.get("display_name") or name
 
     warnings: list[str] = []
@@ -301,7 +373,7 @@ def _inspect_role_dir(
         warnings.append(f"MEMORY.md 超出 15KB 上限（{round(memory_bytes / 1024, 1)} KB）")
     if wish_stats["pending_verify"] >= 5:
         warnings.append(f"WISH.md 待验证已达 {wish_stats['pending_verify']} 条，建议先验收")
-    if not archived and reg_map and not reg.get("registered"):
+    if not archived and kind != "project" and reg_map and not reg.get("registered"):
         warnings.append("未登记到 _agent.md")
 
     if not warnings:
@@ -324,6 +396,8 @@ def _inspect_role_dir(
         "soul": has_soul,
         "memory": has_memory,
         "wish": has_wish,
+        "milestones": has_milestones,
+        "timeline": has_timeline,
         "slots": has_slots,
         "runtime": has_runtime,
         "eval": has_eval,
@@ -338,14 +412,17 @@ def _inspect_role_dir(
         "display_name": display_name,
         "kind": kind,
         "kind_label": kind_label,
+        "category": category,
         "is_symlink": is_symlink,
         "archived": archived,
         "root_label": root_label,
         "path": str(entry_path),
         "real_path": str(real_dir),
+        "project_root": str(project_root.resolve()) if (project_root and project_root.exists()) else "",
+        "memory_path": memory_rel,
         "summary": summary,
         "triggers": triggers,
-        "registered": bool(reg.get("registered")),
+        "registered": bool(reg.get("registered")) if kind != "project" else True,
         "version": version,
         "maintainer": maintainer,
         "updated_at": updated_at,
@@ -383,6 +460,7 @@ def list_roles() -> dict[str, Any]:
                 roots.append((str(item.get("name") or p.name), p))
 
     seen: set[str] = set()
+    seen_real_paths: set[str] = set()
     for label, rpath in roots:
         for child in sorted(rpath.iterdir(), key=lambda x: x.name):
             if child.name.startswith(".") or child.name.startswith("_"):
@@ -392,7 +470,79 @@ def list_roles() -> dict[str, Any]:
             if child.name in seen:
                 continue
             seen.add(child.name)
+            try:
+                seen_real_paths.add(str(child.resolve()))
+            except Exception:
+                pass
             active.append(_inspect_role_dir(child, reg_map, root_label=label, archived=False))
+
+    # Configured project managers (explicit entries with short names & optional project_root)
+    for item in cfg.get("projects") or []:
+        if not isinstance(item, dict) or not item.get("path"):
+            continue
+        p = _expand(str(item.get("path") or ""))
+        if not p or not p.exists() or not p.is_dir():
+            continue
+        pname = str(item.get("name") or "").strip() or p.name
+        if pname in seen:
+            continue
+        proj_root = _expand(str(item.get("project_root") or ""))
+        if not proj_root and p.name == "_项目经理":
+            proj_root = p.parent
+        raw_trigs = item.get("triggers")
+        trigs = [str(t).strip() for t in raw_trigs if str(t).strip()] if isinstance(raw_trigs, list) else None
+        seen.add(pname)
+        try:
+            seen_real_paths.add(str(p.resolve()))
+        except Exception:
+            pass
+        active.append(
+            _inspect_role_dir(
+                p,
+                reg_map,
+                root_label="项目经理",
+                archived=False,
+                kind_override="project",
+                override_name=pname,
+                override_triggers=trigs,
+                override_summary=str(item.get("summary") or "").strip(),
+                project_root=proj_root,
+            )
+        )
+
+    # Optional auto-discovery roots for projects containing `_项目经理/`
+    for proot_raw in cfg.get("project_roots") or []:
+        proot = _expand(str(proot_raw or ""))
+        if not proot or not proot.is_dir():
+            continue
+        for child in sorted(proot.iterdir(), key=lambda x: x.name):
+            if child.name.startswith(".") or child.name.startswith("_") or not child.is_dir():
+                continue
+            pm_dir = child / "_项目经理"
+            if not pm_dir.is_dir():
+                continue
+            try:
+                rp = str(pm_dir.resolve())
+            except Exception:
+                rp = str(pm_dir)
+            if rp in seen_real_paths:
+                continue
+            pname = f"{child.name}项目经理"
+            if pname in seen:
+                continue
+            seen.add(pname)
+            seen_real_paths.add(rp)
+            active.append(
+                _inspect_role_dir(
+                    pm_dir,
+                    reg_map,
+                    root_label="项目经理",
+                    archived=False,
+                    kind_override="project",
+                    override_name=pname,
+                    project_root=child,
+                )
+            )
 
     if archive_dir and archive_dir.exists():
         for child in sorted(archive_dir.iterdir(), key=lambda x: x.name):
@@ -406,6 +556,8 @@ def list_roles() -> dict[str, Any]:
         "active": len(active),
         "archived": len(archived),
         "native": sum(1 for r in active if r["kind"] == "native"),
+        "project": sum(1 for r in active if r["kind"] == "project"),
+        "external": sum(1 for r in active if r["kind"] in ("symlink", "shell")),
         "symlink": sum(1 for r in active if r["kind"] == "symlink"),
         "shell": sum(1 for r in active if r["kind"] == "shell"),
         "warnings": sum(1 for r in active if r["warnings"]),
@@ -431,24 +583,39 @@ def _find_role_entry(role_id: str) -> tuple[dict[str, Any] | None, Path | None]:
     return None, None
 
 
-def _collect_role_files(role_dir: Path) -> list[dict[str, Any]]:
+def _collect_role_files(role_dir: Path, project_root: Path | None = None) -> list[dict[str, Any]]:
     files: list[dict[str, Any]] = []
     allowed_exts = {".md", ".json", ".txt", ".yaml", ".yml"}
-    scan_dirs = [role_dir] + [
-        role_dir / sub for sub in ("slots", "eval", "runtime") if (role_dir / sub).is_dir()
-    ]
     seen: set[str] = set()
-    for d in scan_dirs:
-        for p in sorted(d.iterdir(), key=lambda x: x.name):
-            if p.name.startswith(".") or not p.is_file():
+
+    def walk(cur: Path, depth: int) -> None:
+        if depth > 3:
+            return
+        try:
+            entries = sorted(cur.iterdir(), key=lambda x: x.name)
+        except OSError:
+            return
+        for p in entries:
+            if p.name.startswith("."):
                 continue
-            if p.suffix.lower() not in allowed_exts:
+            if p.is_dir():
+                if p.name in SKIP_SCAN_DIRS or p.name.startswith("_backup"):
+                    continue
+                if depth == 0 and p.name in ("slots", "eval", "runtime", "space", "memory"):
+                    walk(p, depth + 1)
+                elif depth >= 1:
+                    walk(p, depth + 1)
+                continue
+            if not p.is_file() or p.suffix.lower() not in allowed_exts:
                 continue
             rel = str(p.relative_to(role_dir)).replace("\\", "/")
             if rel in seen:
                 continue
             seen.add(rel)
-            st = p.stat()
+            try:
+                st = p.stat()
+            except OSError:
+                continue
             files.append(
                 {
                     "path": rel,
@@ -458,6 +625,39 @@ def _collect_role_files(role_dir: Path) -> list[dict[str, Any]]:
                     "mtime": datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M"),
                 }
             )
+
+    walk(role_dir, 0)
+
+    # For project managers, also expose key project-root records via `@project/` prefix
+    if project_root and project_root.is_dir():
+        try:
+            pr_real = project_root.resolve()
+            rd_real = role_dir.resolve()
+        except OSError:
+            pr_real = project_root
+            rd_real = role_dir
+        if pr_real != rd_real:
+            for rel_name in PROJECT_ROOT_FILES:
+                fp = pr_real / rel_name
+                if not fp.is_file():
+                    continue
+                vpath = f"@project/{rel_name}"
+                if vpath in seen:
+                    continue
+                seen.add(vpath)
+                try:
+                    st = fp.stat()
+                except OSError:
+                    continue
+                files.append(
+                    {
+                        "path": vpath,
+                        "name": fp.name,
+                        "size": st.st_size,
+                        "kb": round(st.st_size / 1024, 2),
+                        "mtime": datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M"),
+                    }
+                )
 
     def sort_key(item: dict[str, Any]) -> tuple[int, str]:
         try:
@@ -469,18 +669,31 @@ def _collect_role_files(role_dir: Path) -> list[dict[str, Any]]:
     return files
 
 
+def _resolve_role_file(role: dict[str, Any], real_dir: Path, rel_path: str) -> Path | None:
+    rel = str(rel_path or "").strip()
+    if rel.startswith("@project/"):
+        pr_str = str(role.get("project_root") or "").strip()
+        if not pr_str:
+            return None
+        return _safe_resolve_child(Path(pr_str), rel[len("@project/"):])
+    return _safe_resolve_child(real_dir, rel)
+
+
 def get_role_detail(role_id: str) -> dict[str, Any]:
     role, real_dir = _find_role_entry(role_id)
     if not role or not real_dir:
         return {"ok": False, "error": f"未找到角色：{role_id}"}
-    files = _collect_role_files(real_dir)
+    proj_root = Path(role["project_root"]) if role.get("project_root") else None
+    files = _collect_role_files(real_dir, project_root=proj_root)
     default_file = files[0]["path"] if files else ""
     default_content = ""
     if default_file:
-        try:
-            default_content = (real_dir / default_file).read_text(encoding="utf-8", errors="replace")
-        except Exception:
-            default_content = ""
+        target = _resolve_role_file(role, real_dir, default_file)
+        if target and target.is_file():
+            try:
+                default_content = target.read_text(encoding="utf-8", errors="replace")
+            except Exception:
+                default_content = ""
     return {
         "ok": True,
         "role": role,
@@ -506,7 +719,7 @@ def read_role_file(role_id: str, rel_path: str) -> dict[str, Any]:
     role, real_dir = _find_role_entry(role_id)
     if not role or not real_dir:
         return {"ok": False, "error": f"未找到角色：{role_id}"}
-    target = _safe_resolve_child(real_dir, rel_path)
+    target = _resolve_role_file(role, real_dir, rel_path)
     if not target or not target.exists() or not target.is_file():
         return {"ok": False, "error": f"文件不存在：{rel_path}"}
     content = target.read_text(encoding="utf-8", errors="replace")
@@ -527,14 +740,14 @@ def write_role_file(role_id: str, rel_path: str, content: str) -> dict[str, Any]
         return {"ok": False, "error": f"未找到角色：{role_id}"}
     if role.get("archived"):
         return {"ok": False, "error": "已归档角色只读，不能直接编辑"}
-    target = _safe_resolve_child(real_dir, rel_path)
+    target = _resolve_role_file(role, real_dir, rel_path)
     if not target:
         return {"ok": False, "error": f"非法文件路径：{rel_path}"}
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(str(content), encoding="utf-8")
     st = target.stat()
     warning = ""
-    if rel_path == "MEMORY.md" and st.st_size > MEMORY_LIMIT_BYTES:
+    if rel_path.endswith("MEMORY.md") and st.st_size > MEMORY_LIMIT_BYTES:
         warning = f"MEMORY.md 当前 {round(st.st_size / 1024, 1)} KB，已超过 15 KB 建议上限"
     return {
         "ok": True,
@@ -551,6 +764,8 @@ MODULE_DEFAULTS: dict[str, tuple[str, str]] = {
     "soul": ("SOUL.md", "soul"),
     "memory": ("MEMORY.md", "memory"),
     "wish": ("WISH.md", "wish"),
+    "milestones": ("MILESTONES.md", ""),
+    "timeline": ("TIMELINE.md", ""),
     "user_profile": ("user-profile.md", ""),
     "capabilities": ("capabilities.md", ""),
     "slots": ("slots/_清单.md", "slots_index"),
@@ -580,6 +795,29 @@ def init_role_module(role_id: str, module_key: str) -> dict[str, Any]:
         name = role["name"]
         if tpl_key:
             content = _read_template(tpl_key).replace("<角色名>", name)
+        elif module_key == "milestones":
+            today = datetime.now().strftime("%Y-%m-%d")
+            content = (
+                f"# {name} · 项目里程碑\n\n"
+                f"> 更新日期：{today} | 顺着交付日期倒推关键节点、前置依赖、责任人与当前状态。\n\n"
+                f"## 当前阶段与目标日期\n\n"
+                f"- 当前阶段：推进中\n"
+                f"- 最近交付日期：待定\n\n"
+                f"## 关键节点清单\n\n"
+                f"| 编号 | 节点 | 前置依赖 | 责任人 | 目标日期 | 状态 |\n"
+                f"|---|---|---|---|---|---|\n"
+                f"| M1 | 项目启动与范围锁定 | — | 小七 | {today} | 已完成 |\n"
+                f"| M2 | 核心交付物初稿 | M1 | 待定 | 待定 | 推进中 |\n"
+            )
+        elif module_key == "timeline":
+            today = datetime.now().strftime("%Y-%m-%d")
+            content = (
+                f"# {name} · 项目时间线与拍板记录\n\n"
+                f"> 完整留存项目从启动、推进到每次拍板的脉络，随时回查某个决定是怎么来的。\n\n"
+                f"| 日期 | 事件或拍板 | 决策依据 / 关联文件 | 状态 |\n"
+                f"|---|---|---|---|\n"
+                f"| {today} | 初始化项目经理角色档案 | 纳入角色管理「项目」分类 | 已落盘 |\n"
+            )
         elif module_key == "user_profile":
             content = f"# 个人配置（{name}）\n\n> 仅存放本机目录、账号与个人偏好，团队共享时不打包。\n\n- 常用参考目录：\n- 默认产出目录：\n- 个人补充约定：\n"
         elif module_key == "capabilities":
@@ -629,6 +867,7 @@ def append_wish(role_id: str, content: str, severity: str = "normal") -> dict[st
     entry = f"\n- [ ] ({today}) {tag} {text}\n"
     cur = wish_path.read_text(encoding="utf-8", errors="replace")
     wish_path.write_text(cur.rstrip() + "\n" + entry, encoding="utf-8")
+    record_event(role_id, "wish_add", {"severity": severity})
     return {
         "ok": True,
         "role_id": role_id,
@@ -1031,6 +1270,14 @@ def archive_role(role_id: str) -> dict[str, Any]:
         return {"ok": False, "error": f"未找到角色：{role_id}"}
     if role.get("archived"):
         return {"ok": False, "error": "该角色已经在归档目录中"}
+    if role.get("kind") == "project":
+        projects = list(cfg.get("projects") or [])
+        new_projects = [p for p in projects if str(p.get("name") or "").strip() != role["name"]]
+        if len(new_projects) == len(projects):
+            return {"ok": False, "error": "自动扫描到的项目请直接归档原项目目录"}
+        cfg["projects"] = new_projects
+        save_config(cfg)
+        return {"ok": True, "id": role_id, "archived_path": "已从项目清单移出（原项目文件保留未删）"}
     src = Path(role["path"])
     archive_dir.mkdir(parents=True, exist_ok=True)
     dst = archive_dir / src.name
@@ -1060,20 +1307,39 @@ def rename_role(role_id: str, new_name: str) -> dict[str, Any]:
         return {"ok": False, "error": "新名称与当前名称相同"}
 
     src = Path(role["path"])
-    dst = src.parent / clean_new
     is_case_only = clean_new.lower() == old_name.lower()
-    if not is_case_only and (dst.exists() or dst.is_symlink()):
-        return {"ok": False, "error": f"目标名称已存在：{clean_new}"}
+    if role.get("kind") == "project":
+        projects = list(cfg.get("projects") or [])
+        updated = False
+        for item in projects:
+            if str(item.get("name") or "").strip() == old_name:
+                item["name"] = clean_new
+                trigs = item.get("triggers")
+                if isinstance(trigs, list):
+                    item["triggers"] = [f"@@{clean_new}" if t == f"@@{old_name}" else t for t in trigs]
+                else:
+                    item["triggers"] = [f"@@{clean_new}"]
+                updated = True
+                break
+        if not updated:
+            return {"ok": False, "error": "未在 projects 配置中找到该项目经理"}
+        cfg["projects"] = projects
+        save_config(cfg)
+        dst = src
+    else:
+        dst = src.parent / clean_new
+        if not is_case_only and (dst.exists() or dst.is_symlink()):
+            return {"ok": False, "error": f"目标名称已存在：{clean_new}"}
 
-    try:
-        if is_case_only:
-            tmp = src.parent / f".{old_name}.__renaming_{os.getpid()}"
-            src.rename(tmp)
-            tmp.rename(dst)
-        else:
-            src.rename(dst)
-    except OSError as exc:
-        return {"ok": False, "error": f"重命名失败：{exc}"}
+        try:
+            if is_case_only:
+                tmp = src.parent / f".{old_name}.__renaming_{os.getpid()}"
+                src.rename(tmp)
+                tmp.rename(dst)
+            else:
+                src.rename(dst)
+        except OSError as exc:
+            return {"ok": False, "error": f"重命名失败：{exc}"}
 
     # Sync custom avatar filename in ~/.role-manager/avatars/ if present
     avatars_dir = data_dir() / "avatars"
@@ -1095,6 +1361,9 @@ def rename_role(role_id: str, new_name: str) -> dict[str, Any]:
     ws_root = str(_expand(cfg.get("workspace_root", "")) or "")
     registry_file = str(_expand(cfg.get("registry_file", "")) or "")
     real_path = str(dst.resolve()) if dst.exists() else str(dst)
+
+    record_rename_alias(old_name, clean_new)
+    record_event(clean_new, "rename", {"old_name": old_name})
 
     relink_prompt = (
         f"角色管理刚刚完成了一次角色重命名，请作为角色调度机制层，全量排查并重新链接本次重命名带来的所有影响：\n\n"
@@ -1124,3 +1393,155 @@ def rename_role(role_id: str, new_name: str) -> dict[str, Any]:
         "real_path": real_path,
         "relink_prompt": relink_prompt,
     }
+
+
+def _ideas_path() -> Path:
+    return data_dir() / "ideas.json"
+
+
+def _load_ideas() -> list[dict[str, Any]]:
+    p = _ideas_path()
+    if not p.exists():
+        return []
+    try:
+        raw = json.loads(p.read_text(encoding="utf-8"))
+        return raw if isinstance(raw, list) else []
+    except Exception:
+        return []
+
+
+def _save_ideas(items: list[dict[str, Any]]) -> None:
+    _ideas_path().write_text(json.dumps(items, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+def list_ideas() -> dict[str, Any]:
+    items = _load_ideas()
+    open_cnt = sum(1 for x in items if x.get("status", "open") == "open")
+    return {"ok": True, "ideas": items, "open_count": open_cnt}
+
+
+def add_idea(content: str, tag: str = "交互") -> dict[str, Any]:
+    text = str(content or "").strip()
+    if not text:
+        return {"ok": False, "error": "想法内容不能为空"}
+    items = _load_ideas()
+    item = {
+        "id": f"idea_{int(datetime.now().timestamp() * 1000)}",
+        "content": text,
+        "tag": str(tag or "交互").strip()[:12] or "交互",
+        "status": "open",
+        "created_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
+    }
+    items.insert(0, item)
+    _save_ideas(items)
+    open_cnt = sum(1 for x in items if x.get("status", "open") == "open")
+    return {"ok": True, "idea": item, "ideas": items, "open_count": open_cnt}
+
+
+def update_idea(idea_id: str, status: str | None = None, content: str | None = None) -> dict[str, Any]:
+    items = _load_ideas()
+    found = False
+    for it in items:
+        if it.get("id") == idea_id:
+            if status in ("open", "done"):
+                it["status"] = status
+            if content is not None and str(content).strip():
+                it["content"] = str(content).strip()
+            found = True
+            break
+    if not found:
+        return {"ok": False, "error": f"未找到暂存条目：{idea_id}"}
+    _save_ideas(items)
+    open_cnt = sum(1 for x in items if x.get("status", "open") == "open")
+    return {"ok": True, "ideas": items, "open_count": open_cnt}
+
+
+def delete_idea(idea_id: str) -> dict[str, Any]:
+    items = _load_ideas()
+    new_items = [it for it in items if it.get("id") != idea_id]
+    if len(new_items) == len(items):
+        return {"ok": False, "error": f"未找到暂存条目：{idea_id}"}
+    _save_ideas(new_items)
+    open_cnt = sum(1 for x in new_items if x.get("status", "open") == "open")
+    return {"ok": True, "ideas": new_items, "open_count": open_cnt}
+
+
+def _events_path() -> Path:
+    return data_dir() / "events.jsonl"
+
+
+def record_event(role_id: str, event_type: str, meta: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Append a lightweight local telemetry event for a role (never written into git repo)."""
+    rid = str(role_id or "").strip()
+    etype = str(event_type or "").strip()
+    if not rid or not etype:
+        return {"ok": False, "error": "role_id 和 event_type 不能为空"}
+    item = {
+        "ts": datetime.now().isoformat(timespec="seconds"),
+        "role_id": rid,
+        "type": etype,
+        "meta": meta if isinstance(meta, dict) else {},
+    }
+    try:
+        with _events_path().open("a", encoding="utf-8") as f:
+            f.write(json.dumps(item, ensure_ascii=False) + "\n")
+    except OSError as exc:
+        return {"ok": False, "error": str(exc)}
+    return {"ok": True, "event": item}
+
+
+def load_events() -> list[dict[str, Any]]:
+    p = _events_path()
+    if not p.exists():
+        return []
+    out: list[dict[str, Any]] = []
+    try:
+        with p.open("r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                s = line.strip()
+                if not s:
+                    continue
+                try:
+                    obj = json.loads(s)
+                    if isinstance(obj, dict):
+                        out.append(obj)
+                except Exception:
+                    continue
+    except OSError:
+        return []
+    return out
+
+
+def _aliases_path() -> Path:
+    return data_dir() / "aliases.json"
+
+
+def load_aliases() -> dict[str, str]:
+    """Return map of old_role_name -> current_role_name."""
+    p = _aliases_path()
+    if not p.exists():
+        return {}
+    try:
+        raw = json.loads(p.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            return {str(k): str(v) for k, v in raw.items() if k and v}
+    except Exception:
+        pass
+    return {}
+
+
+def record_rename_alias(old_name: str, new_name: str) -> None:
+    if not old_name or not new_name or old_name == new_name:
+        return
+    aliases = load_aliases()
+    # Update any existing chain pointing to old_name
+    for k, v in list(aliases.items()):
+        if v == old_name:
+            aliases[k] = new_name
+    aliases[old_name] = new_name
+    aliases.pop(new_name, None)
+    try:
+        _aliases_path().write_text(json.dumps(aliases, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    except OSError:
+        pass
+

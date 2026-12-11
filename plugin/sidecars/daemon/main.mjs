@@ -188,6 +188,20 @@ async function handleRpc(action, payload = {}) {
         { prompt: payload.prompt || '' },
         150000,
       );
+    case 'avatar_generate_draft':
+      return callCore(
+        'POST',
+        '/api/avatars/generate',
+        null,
+        {
+          name: payload.name || '',
+          summary: payload.summary || '',
+          scenarios: payload.scenarios || '',
+          values: payload.values || '',
+          prompt: payload.prompt || '',
+        },
+        150000,
+      );
     case 'avatars_sync':
       return callCore('POST', '/api/avatars/sync', null, { force: Boolean(payload.force) });
     case 'avatars_status':
@@ -198,6 +212,54 @@ async function handleRpc(action, payload = {}) {
         `/api/roles/${encodeURIComponent(String(payload.id || ''))}/rename`,
         null,
         { new_name: payload.new_name || '' },
+      );
+    case 'team_pool_list':
+      return callCore('GET', '/api/team/pool');
+    case 'role_team_preview':
+      return callCore('GET', `/api/roles/${encodeURIComponent(String(payload.id || ''))}/team-preview`);
+    case 'role_team_publish':
+      return callCore(
+        'POST',
+        `/api/roles/${encodeURIComponent(String(payload.id || ''))}/publish-team`,
+        null,
+        payload,
+        45000,
+      );
+    case 'repo_analyze':
+      return callCore('POST', '/api/repo/analyze', null, { url: payload.url || '' }, 45000);
+    case 'repo_create':
+      return callCore('POST', '/api/repo/create', null, payload, 120000);
+    case 'ideas_list':
+      return callCore('GET', '/api/ideas');
+    case 'idea_add':
+      return callCore('POST', '/api/ideas', null, { content: payload.content || '', tag: payload.tag || '交互' });
+    case 'idea_update':
+      return callCore(
+        'POST',
+        `/api/ideas/${encodeURIComponent(String(payload.id || ''))}/update`,
+        null,
+        { status: payload.status, content: payload.content },
+      );
+    case 'idea_delete':
+      return callCore('POST', `/api/ideas/${encodeURIComponent(String(payload.id || ''))}/delete`, null, {});
+    case 'insights_get':
+      return callCore('GET', '/api/insights', {
+        days: payload.days !== undefined ? payload.days : 30,
+        refresh: payload.refresh ? '1' : '0',
+      }, null, 60000);
+    case 'role_event_record':
+      return callCore('POST', '/api/events', null, {
+        role_id: payload.role_id || '',
+        type: payload.type || '',
+        meta: payload.meta || {},
+      });
+    case 'core_request':
+      return callCore(
+        String(payload.method || 'GET').toUpperCase(),
+        String(payload.path || '/api/health'),
+        payload.query || null,
+        payload.body !== undefined ? payload.body : null,
+        Number(payload.timeoutMs || 30000),
       );
     case 'templates_list':
       return callCore('GET', '/api/templates');

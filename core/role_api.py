@@ -16,7 +16,10 @@ from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
 import avatar_gen
+import repo_analyzer
+import role_insights
 import role_store
+import team_sync
 
 UI_DIR = role_store.REPO_ROOT / "plugin" / "ui"
 
@@ -190,6 +193,26 @@ class RoleHandler(BaseHTTPRequestHandler):
             self._send_json(200, avatar_gen.get_job_status())
             return
 
+        if path == "/api/ideas":
+            self._send_json(200, role_store.list_ideas())
+            return
+
+        if path == "/api/team/pool":
+            self._send_json(200, team_sync.list_team_pool())
+            return
+
+        if path == "/api/insights":
+            raw_days = (qs.get("days") or ["30"])[0]
+            try:
+                days = int(raw_days)
+            except ValueError:
+                days = 30
+            if days not in (0, 7, 30, 90):
+                days = 30
+            refresh = (qs.get("refresh") or ["0"])[0] in ("1", "true", "yes")
+            self._send_json(200, role_insights.compute_insights(days=days, force_refresh=refresh))
+            return
+
         if path.startswith("/api/roles/"):
             rest = path[len("/api/roles/"):]
             parts = [unquote(p) for p in rest.split("/") if p]
@@ -200,6 +223,10 @@ class RoleHandler(BaseHTTPRequestHandler):
             if len(parts) == 2 and parts[1] == "file":
                 rel = (qs.get("path") or [""])[0]
                 res = role_store.read_role_file(parts[0], rel)
+                self._send_json(200 if res.get("ok") else 404, res)
+                return
+            if len(parts) == 2 and parts[1] == "team-preview":
+                res = team_sync.preview_team_publish(parts[0])
                 self._send_json(200 if res.get("ok") else 404, res)
                 return
 
@@ -228,6 +255,48 @@ class RoleHandler(BaseHTTPRequestHandler):
             self._send_json(200 if res.get("ok") else 400, res)
             return
 
+        if path == "/api/repo/analyze":
+            res = repo_analyzer.analyze_repo(str(body.get("url") or ""))
+            self._send_json(200 if res.get("ok") else 400, res)
+            return
+
+        if path == "/api/repo/create":
+            res = repo_analyzer.create_role_from_repo(body)
+            if res.get("ok"):
+                _notify_counts()
+            self._send_json(200 if res.get("ok") else 400, res)
+            return
+
+        if path == "/api/ideas":
+            res = role_store.add_idea(str(body.get("content") or ""), str(body.get("tag") or "交互"))
+            self._send_json(200 if res.get("ok") else 400, res)
+            return
+
+        if path == "/api/events":
+            res = role_store.record_event(
+                str(body.get("role_id") or ""),
+                str(body.get("type") or ""),
+                body.get("meta") if isinstance(body.get("meta"), dict) else {},
+            )
+            self._send_json(200 if res.get("ok") else 400, res)
+            return
+
+        if path.startswith("/api/ideas/"):
+            rest = path[len("/api/ideas/"):]
+            parts = [unquote(p) for p in rest.split("/") if p]
+            if len(parts) == 2 and parts[1] == "update":
+                res = role_store.update_idea(
+                    parts[0],
+                    status=body.get("status"),
+                    content=body.get("content"),
+                )
+                self._send_json(200 if res.get("ok") else 400, res)
+                return
+            if len(parts) == 2 and parts[1] == "delete":
+                res = role_store.delete_idea(parts[0])
+                self._send_json(200 if res.get("ok") else 400, res)
+                return
+
         if path == "/api/avatars/sync":
             only_missing = not bool(body.get("force"))
             res = avatar_gen.start_sync_job_async(
@@ -237,6 +306,22 @@ class RoleHandler(BaseHTTPRequestHandler):
                     _notify_counts(),
                 ),
             )
+            self._send_json(200 if res.get("ok") else 400, res)
+            return
+
+        if path == "/api/avatars/generate":
+            try:
+                res = avatar_gen.generate_preview_avatar(
+                    name=str(body.get("name") or ""),
+                    summary=str(body.get("summary") or ""),
+                    scenarios=str(body.get("scenarios") or ""),
+                    values=str(body.get("values") or ""),
+                    extra_prompt=str(body.get("prompt") or ""),
+                )
+            except Exception as exc:
+                res = {"ok": False, "error": str(exc)}
+            if res.get("ok"):
+                _notify_counts()
             self._send_json(200 if res.get("ok") else 400, res)
             return
 
@@ -282,6 +367,19 @@ class RoleHandler(BaseHTTPRequestHandler):
                 res = role_store.rename_role(parts[0], str(body.get("new_name") or ""))
                 if res.get("ok"):
                     _notify_counts()
+                self._send_json(200 if res.get("ok") else 400, res)
+                return
+            if len(parts) == 2 and parts[1] == "publish-team":
+                res = team_sync.publish_to_team(
+                    parts[0],
+                    summary=str(body.get("summary") or ""),
+                    version=str(body.get("version") or ""),
+                    notify=bool(body.get("notify", True)),
+                    create_issue=bool(body.get("create_issue", False)),
+                    notify_target=str(body.get("notify_target") or ""),
+                    sanitize_compat=bool(body.get("sanitize_compat", True)),
+                    generate_readme=bool(body.get("generate_readme", True)),
+                )
                 self._send_json(200 if res.get("ok") else 400, res)
                 return
 

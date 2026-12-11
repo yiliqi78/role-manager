@@ -8,8 +8,10 @@ then crops/resizes/compresses outputs into ~/.role-manager/avatars/<role>.png
 
 from __future__ import annotations
 
+import base64
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -20,6 +22,8 @@ from pathlib import Path
 from typing import Any, Callable
 
 import role_store
+
+BUILTIN_REF_DIR = role_store.REPO_ROOT / "plugin" / "assets" / "avatar-refs"
 
 DEFAULT_STYLE_PROMPT = (
     "日系清透动漫风格半身胸像头像，严格保持参考图的细匀暖黑线条、清透赛璐璐平涂质感、"
@@ -140,14 +144,43 @@ def _resolve_ref_paths(cfg: dict[str, Any], profile: dict[str, Any]) -> list[Pat
         if p.exists() and p.is_file():
             paths.append(p)
 
-    # Fallback: pick up to 2 png/jpg from reference_dir if none matched
+    # Fallback 1: pick up to 2 png/jpg from configured reference_dir
     if not paths and ref_dir and ref_dir.is_dir():
         for fp in sorted(ref_dir.iterdir()):
             if fp.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp") and fp.is_file():
                 paths.append(fp)
                 if len(paths) >= 2:
                     break
+
+    # Fallback 2: built-in plugin style references (works out of the box with zero config)
+    if not paths and BUILTIN_REF_DIR.is_dir():
+        gender = str(profile.get("gender") or "").lower()
+        preferred: list[Path] = []
+        if gender in ("female", "f", "女"):
+            preferred = [BUILTIN_REF_DIR / "ref_female.png", BUILTIN_REF_DIR / "ref_male.png"]
+        elif gender in ("male", "m", "男"):
+            preferred = [BUILTIN_REF_DIR / "ref_male.png", BUILTIN_REF_DIR / "ref_female.png"]
+        else:
+            preferred = [BUILTIN_REF_DIR / "ref_female.png", BUILTIN_REF_DIR / "ref_male.png"]
+        for fp in preferred:
+            if fp.exists() and fp.is_file():
+                paths.append(fp)
+        if not paths:
+            for fp in sorted(BUILTIN_REF_DIR.iterdir()):
+                if fp.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp") and fp.is_file():
+                    paths.append(fp)
+                    if len(paths) >= 2:
+                        break
     return paths[:3]
+
+
+def _file_to_data_uri(fp: Path) -> str:
+    try:
+        raw = fp.read_bytes()
+        b64 = base64.b64encode(raw).decode("ascii")
+        return f"data:image/png;base64,{b64}"
+    except Exception:
+        return ""
 
 
 def _extract_role_context(role: dict[str, Any]) -> str:
@@ -396,6 +429,69 @@ def generate_role_avatar(
         "kb": round(meta["bytes"] / 1024, 1),
         "mode": meta["mode"],
         "refs": [r.name for r in refs],
+        "avatar_data": _file_to_data_uri(dst),
+    }
+
+
+def generate_preview_avatar(
+    name: str,
+    summary: str = "",
+    scenarios: str = "",
+    values: str = "",
+    extra_prompt: str = "",
+) -> dict[str, Any]:
+    """Generate an avatar during manual role creation (before or after role folder exists)."""
+    clean_name = re.sub(r'[\\/:*?"<>|]+', "", str(name or "").strip())
+    if not clean_name:
+        return {"ok": False, "error": "请先填写角色名称，再点击生成头像"}
+
+    # If the role already exists on disk, reuse full role context
+    detail = role_store.get_role_detail(clean_name)
+    if detail.get("ok"):
+        return generate_role_avatar(clean_name, extra_prompt=extra_prompt, force=True)
+
+    cfg = load_avatar_config()
+    style = str(cfg.get("style_prompt") or DEFAULT_STYLE_PROMPT).strip()
+    refs = _resolve_ref_paths(cfg, {})
+
+    hints: list[str] = [f"角色名称：「{clean_name}」"]
+    if str(summary or "").strip():
+        hints.append(f"一句话职责：{str(summary).strip()[:160]}")
+    if str(scenarios or "").strip():
+        hints.append(f"典型场景：{str(scenarios).strip()[:140]}")
+    if str(values or "").strip():
+        hints.append(f"气质与价值排序：{str(values).strip()[:120]}")
+
+    prompt = (
+        f"{style} 请为即将创建的新专家角色设计专属人物头像。"
+        f"{'；'.join(hints)}。"
+        "请根据角色名称与职责设计自然贴切的年龄感、发型、神态、低饱和日常服饰以及1件克制的职业点睛配饰，"
+        "背景采用极浅暖米白或极浅雾灰纯色微纸感背景。"
+    )
+    extra = str(extra_prompt or "").strip()
+    if extra:
+        prompt = f"{prompt} 用户补充的外观要求：{extra}。"
+
+    dst = avatar_file_path(clean_name)
+    target_px = int(cfg.get("target_px") or 512)
+    max_kb = int(cfg.get("max_kb") or 200)
+
+    with tempfile.TemporaryDirectory(prefix="rm-avatar-") as tmp:
+        raw_img = _run_arkcli_gen(prompt, refs, cfg, Path(tmp))
+        meta = compress_to_avatar(raw_img, dst, target_px=target_px, max_kb=max_kb)
+
+    return {
+        "ok": True,
+        "skipped": False,
+        "name": clean_name,
+        "path": meta["path"],
+        "width": meta["width"],
+        "height": meta["height"],
+        "bytes": meta["bytes"],
+        "kb": round(meta["bytes"] / 1024, 1),
+        "mode": meta["mode"],
+        "refs": [r.name for r in refs],
+        "avatar_data": _file_to_data_uri(dst),
     }
 
 
