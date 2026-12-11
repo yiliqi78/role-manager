@@ -345,7 +345,19 @@ class RoleHandler(BaseHTTPRequestHandler):
                 self._send_json(200 if res.get("ok") else 400, res)
                 return
             if len(parts) == 2 and parts[1] == "archive":
-                res = role_store.archive_role(parts[0])
+                res = role_store.archive_role(
+                    parts[0],
+                    remove_from_registry=bool(body.get("remove_from_registry", True)),
+                )
+                if res.get("ok"):
+                    _notify_counts()
+                self._send_json(200 if res.get("ok") else 400, res)
+                return
+            if len(parts) == 2 and parts[1] == "unarchive":
+                res = role_store.unarchive_role(
+                    parts[0],
+                    register_to_index=bool(body.get("register_to_index", True)),
+                )
                 if res.get("ok"):
                     _notify_counts()
                 self._send_json(200 if res.get("ok") else 400, res)
@@ -398,14 +410,18 @@ class RoleHandler(BaseHTTPRequestHandler):
             rest = path[len("/api/roles/"):]
             parts = [unquote(p) for p in rest.split("/") if p]
             if len(parts) == 2 and parts[1] == "file":
+                exp_mtime = body.get("expected_mtime_ns")
                 res = role_store.write_role_file(
                     parts[0],
                     str(body.get("path") or ""),
                     str(body.get("content") or ""),
+                    expected_mtime_ns=exp_mtime,
+                    force=bool(body.get("force", False)),
                 )
                 if res.get("ok"):
                     _notify_counts()
-                self._send_json(200 if res.get("ok") else 400, res)
+                status_code = 200 if res.get("ok") else (409 if res.get("conflict") else 400)
+                self._send_json(status_code, res)
                 return
 
         self._send_json(404, {"ok": False, "error": f"Unknown endpoint: {path}"})

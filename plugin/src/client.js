@@ -90,7 +90,7 @@
 
   function navigateConversation(convId) {
     if (!convId) return;
-    if (ui) ui.close();
+    if (ui) ui.close(true);
     try {
       window.history.pushState({}, '', `/c/${convId}`);
       window.dispatchEvent(new PopStateEvent('popstate'));
@@ -113,7 +113,7 @@
     // 优先选择最靠下方的可见对话输入框
     candidates.sort((a, b) => b.getBoundingClientRect().bottom - a.getBoundingClientRect().bottom);
     const input = candidates[0];
-    if (ui) ui.close();
+    if (ui) ui.close(true);
     setTimeout(() => {
       try {
         input.focus();
@@ -215,7 +215,12 @@
   }
 
   function onKeyDown(e) {
-    if (e.key === 'Escape' && ui && ui.isOpen()) ui.close();
+    if (e.key === 'Escape' && ui && ui.isOpen()) {
+      e.preventDefault();
+      e.stopPropagation();
+      if (typeof ui.handleEscape === 'function') ui.handleEscape();
+      else ui.close();
+    }
   }
   function onOutsidePointerDown(e) {
     if (!ui || !ui.isOpen()) return;

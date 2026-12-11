@@ -160,7 +160,12 @@ async function handleRpc(action, payload = {}) {
         'PUT',
         `/api/roles/${encodeURIComponent(String(payload.id || ''))}/file`,
         null,
-        { path: payload.path || '', content: payload.content ?? '' },
+        {
+          path: payload.path || '',
+          content: payload.content ?? '',
+          expected_mtime_ns: payload.expected_mtime_ns ?? null,
+          force: Boolean(payload.force),
+        },
       );
     case 'role_init_module':
       return callCore(
@@ -179,7 +184,19 @@ async function handleRpc(action, payload = {}) {
     case 'role_create':
       return callCore('POST', '/api/roles', null, payload);
     case 'role_archive':
-      return callCore('POST', `/api/roles/${encodeURIComponent(String(payload.id || ''))}/archive`, null, {});
+      return callCore(
+        'POST',
+        `/api/roles/${encodeURIComponent(String(payload.id || ''))}/archive`,
+        null,
+        { remove_from_registry: payload.remove_from_registry !== false },
+      );
+    case 'role_unarchive':
+      return callCore(
+        'POST',
+        `/api/roles/${encodeURIComponent(String(payload.id || ''))}/unarchive`,
+        null,
+        { register_to_index: payload.register_to_index !== false },
+      );
     case 'role_avatar_gen':
       return callCore(
         'POST',

@@ -247,7 +247,7 @@ def _count_wish_items(wish_path: Path) -> dict[str, int]:
         return {"open": 0, "pending_verify": 0, "total": 0}
     open_cnt = len(re.findall(r"^\s*-\s*\[\s\]", text, flags=re.M))
     done_cnt = len(re.findall(r"^\s*-\s*\[[xX]\]", text, flags=re.M))
-    pending_verify = len(re.findall(r"待验证", text))
+    pending_verify = len(re.findall(r"^\s*-\s*\[\s\].*待验证", text, flags=re.M))
     return {"open": open_cnt, "pending_verify": pending_verify, "total": open_cnt + done_cnt}
 
 
@@ -687,11 +687,13 @@ def get_role_detail(role_id: str) -> dict[str, Any]:
     files = _collect_role_files(real_dir, project_root=proj_root)
     default_file = files[0]["path"] if files else ""
     default_content = ""
+    default_mtime_ns: int | None = None
     if default_file:
         target = _resolve_role_file(role, real_dir, default_file)
         if target and target.is_file():
             try:
                 default_content = target.read_text(encoding="utf-8", errors="replace")
+                default_mtime_ns = target.stat().st_mtime_ns
             except Exception:
                 default_content = ""
     return {
@@ -700,6 +702,7 @@ def get_role_detail(role_id: str) -> dict[str, Any]:
         "files": files,
         "default_file": default_file,
         "default_content": default_content,
+        "default_mtime_ns": default_mtime_ns,
     }
 
 
@@ -731,10 +734,17 @@ def read_role_file(role_id: str, rel_path: str) -> dict[str, Any]:
         "content": content,
         "size": st.st_size,
         "kb": round(st.st_size / 1024, 2),
+        "mtime_ns": st.st_mtime_ns,
     }
 
 
-def write_role_file(role_id: str, rel_path: str, content: str) -> dict[str, Any]:
+def write_role_file(
+    role_id: str,
+    rel_path: str,
+    content: str,
+    expected_mtime_ns: int | None = None,
+    force: bool = False,
+) -> dict[str, Any]:
     role, real_dir = _find_role_entry(role_id)
     if not role or not real_dir:
         return {"ok": False, "error": f"未找到角色：{role_id}"}
@@ -743,6 +753,20 @@ def write_role_file(role_id: str, rel_path: str, content: str) -> dict[str, Any]
     target = _resolve_role_file(role, real_dir, rel_path)
     if not target:
         return {"ok": False, "error": f"非法文件路径：{rel_path}"}
+    if not force and expected_mtime_ns is not None and target.exists():
+        try:
+            cur_mtime_ns = target.stat().st_mtime_ns
+            exp_val = int(expected_mtime_ns)
+            if cur_mtime_ns != exp_val:
+                return {
+                    "ok": False,
+                    "conflict": True,
+                    "error": "该文件已被外部修改（可能由后台 Agent 或其他编辑器写入），请确认是否覆盖或重新加载最新版本",
+                    "current_mtime_ns": cur_mtime_ns,
+                    "expected_mtime_ns": exp_val,
+                }
+        except (ValueError, TypeError, OSError):
+            pass
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(str(content), encoding="utf-8")
     st = target.stat()
@@ -755,6 +779,7 @@ def write_role_file(role_id: str, rel_path: str, content: str) -> dict[str, Any]
         "path": rel_path,
         "size": st.st_size,
         "kb": round(st.st_size / 1024, 2),
+        "mtime_ns": st.st_mtime_ns,
         "warning": warning,
     }
 
@@ -839,11 +864,13 @@ def init_role_module(role_id: str, module_key: str) -> dict[str, Any]:
         else:
             content = f"# {name}\n\n"
         target.write_text(content, encoding="utf-8")
+    st = target.stat()
     return {
         "ok": True,
         "role_id": role_id,
         "path": rel_path,
         "content": target.read_text(encoding="utf-8", errors="replace"),
+        "mtime_ns": st.st_mtime_ns,
     }
 
 
@@ -951,6 +978,25 @@ def _append_registry(
         registry_path.write_text("\n".join(out) + "\n", encoding="utf-8")
         return True
     return False
+
+
+def _remove_from_registry(registry_path: Path | None, role_name: str) -> bool:
+    """Remove registration and dispatch table rows for a role from _agent.md."""
+    if not registry_path or not registry_path.exists() or not role_name:
+        return False
+    try:
+        text = registry_path.read_text(encoding="utf-8", errors="replace")
+    except Exception:
+        return False
+    needle = f"(../{role_name}/identity.md)"
+    if needle not in text:
+        return False
+    lines = text.splitlines()
+    new_lines = [line for line in lines if not (line.strip().startswith("|") and needle in line)]
+    if len(new_lines) == len(lines):
+        return False
+    registry_path.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+    return True
 
 
 def create_role(payload: dict[str, Any]) -> dict[str, Any]:
@@ -1260,7 +1306,7 @@ def create_role(payload: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def archive_role(role_id: str) -> dict[str, Any]:
+def archive_role(role_id: str, remove_from_registry: bool = True) -> dict[str, Any]:
     cfg = load_config()
     archive_dir = _expand(cfg.get("archive_dir", ""))
     if not archive_dir:
@@ -1277,14 +1323,58 @@ def archive_role(role_id: str) -> dict[str, Any]:
             return {"ok": False, "error": "自动扫描到的项目请直接归档原项目目录"}
         cfg["projects"] = new_projects
         save_config(cfg)
-        return {"ok": True, "id": role_id, "archived_path": "已从项目清单移出（原项目文件保留未删）"}
+        return {"ok": True, "id": role_id, "archived_path": "已从项目清单移出（原项目文件保留未删）", "removed_from_registry": False}
     src = Path(role["path"])
     archive_dir.mkdir(parents=True, exist_ok=True)
     dst = archive_dir / src.name
     if dst.exists():
         return {"ok": False, "error": f"归档目录已存在同名文件夹：{dst.name}"}
     shutil.move(str(src), str(dst))
-    return {"ok": True, "id": role_id, "archived_path": str(dst)}
+    removed_reg = False
+    if remove_from_registry:
+        reg_path = _expand(cfg.get("registry_file", ""))
+        if reg_path and reg_path.exists():
+            removed_reg = _remove_from_registry(reg_path, role["name"])
+    return {
+        "ok": True,
+        "id": role_id,
+        "archived_path": str(dst),
+        "removed_from_registry": removed_reg,
+    }
+
+
+def unarchive_role(role_id: str, register_to_index: bool = True) -> dict[str, Any]:
+    """Restore an archived role back to agents_dir and optionally re-register in _agent.md."""
+    cfg = load_config()
+    agents_dir = _expand(cfg.get("agents_dir", ""))
+    if not agents_dir:
+        return {"ok": False, "error": "尚未配置角色目录（agents_dir），请先在设置中指定"}
+    role, _real_dir = _find_role_entry(role_id)
+    if not role:
+        return {"ok": False, "error": f"未找到角色：{role_id}"}
+    if not role.get("archived"):
+        return {"ok": False, "error": "该角色当前已是现役状态"}
+    src = Path(role["path"])
+    if not src.exists() and not src.is_symlink():
+        return {"ok": False, "error": f"归档目录中未找到：{src}"}
+    agents_dir.mkdir(parents=True, exist_ok=True)
+    dst = agents_dir / src.name
+    if dst.exists() or dst.is_symlink():
+        return {"ok": False, "error": f"现役目录已存在同名角色：{dst.name}"}
+    shutil.move(str(src), str(dst))
+    registered = False
+    if register_to_index:
+        reg_path = _expand(cfg.get("registry_file", ""))
+        if reg_path and reg_path.exists():
+            summary = str(role.get("summary") or "").strip() or f"协助处理{role['name']}相关事务"
+            triggers = list(role.get("triggers") or []) or [f"@@{role['name']}"]
+            registered = _append_registry(reg_path, role["name"], role.get("kind") or "native", summary, triggers)
+    return {
+        "ok": True,
+        "id": role_id,
+        "restored_path": str(dst),
+        "registered": registered,
+    }
 
 
 def rename_role(role_id: str, new_name: str) -> dict[str, Any]:

@@ -40,7 +40,13 @@
       case 'role_create':
         return api('POST', '/api/roles', payload);
       case 'role_archive':
-        return api('POST', `/api/roles/${encodeURIComponent(payload.id || '')}/archive`, {});
+        return api('POST', `/api/roles/${encodeURIComponent(payload.id || '')}/archive`, {
+          remove_from_registry: payload.remove_from_registry !== false,
+        });
+      case 'role_unarchive':
+        return api('POST', `/api/roles/${encodeURIComponent(payload.id || '')}/unarchive`, {
+          register_to_index: payload.register_to_index !== false,
+        });
       case 'role_rename':
         return api('POST', `/api/roles/${encodeURIComponent(payload.id || '')}/rename`, { new_name: payload.new_name || '' });
       case 'team_pool_list':
