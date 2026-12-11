@@ -1,0 +1,953 @@
+#!/usr/bin/env python3
+"""Role Manager storage, scanner, health checker, and Role Designer v2 generator.
+
+Pure Python stdlib, zero external dependencies.
+All personal paths live in ~/.role-manager/config.json — never hardcoded in source.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+TEMPLATES_DIR = REPO_ROOT / "templates"
+MEMORY_LIMIT_BYTES = 15 * 1024  # 15 KB hard guideline from Role Designer v2
+
+TEMPLATE_MAP = {
+    "identity": "必选核心_identity.md",
+    "soul": "必选核心_SOUL.md",
+    "memory": "长期记忆_MEMORY.md",
+    "wish": "愿望池_WISH.md",
+    "slots_index": "外设清单_slots.md",
+    "slots_context": "外设_资料指路_context.md",
+    "slots_skills": "外设_技能命令_skills.md",
+    "slots_visual": "外设_视觉规范_visual.md",
+    "slots_feishu": "外设_飞书群_feishu-bot.md",
+    "slots_repo": "外设_外部仓库_repo-plug.md",
+    "runtime": "极简运行清单_runtime.md",
+    "eval": "上线测试_eval.md",
+}
+
+KEY_FILES_ORDER = [
+    "identity.md",
+    "SOUL.md",
+    "MEMORY.md",
+    "WISH.md",
+    "repo-plug.json",
+    "harness-coupling.md",
+    "capabilities.md",
+    "user-profile.md",
+    "version.json",
+    "README.md",
+    "slots/_清单.md",
+]
+
+
+def data_dir() -> Path:
+    custom = os.environ.get("ROLE_MANAGER_DATA_DIR", "").strip()
+    p = Path(custom).expanduser() if custom else (Path.home() / ".role-manager")
+    p.mkdir(parents=True, exist_ok=True)
+    return p
+
+
+def config_path() -> Path:
+    return data_dir() / "config.json"
+
+
+def api_info_path() -> Path:
+    return data_dir() / "api.json"
+
+
+def default_config() -> dict[str, Any]:
+    return {
+        "server": {"host": "127.0.0.1", "port": 18767},
+        "agents_dir": "",
+        "registry_file": "",
+        "archive_dir": "",
+        "extra_roots": [],
+    }
+
+
+def load_config() -> dict[str, Any]:
+    p = config_path()
+    base = default_config()
+    if p.exists():
+        try:
+            raw = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                base.update(raw)
+                if isinstance(raw.get("server"), dict):
+                    srv = dict(default_config()["server"])
+                    srv.update(raw["server"])
+                    base["server"] = srv
+        except Exception:
+            pass
+    return base
+
+
+def save_config(cfg: dict[str, Any]) -> Path:
+    p = config_path()
+    cur = load_config()
+    for k in ("agents_dir", "registry_file", "archive_dir", "extra_roots"):
+        if k in cfg:
+            cur[k] = cfg[k]
+    if isinstance(cfg.get("server"), dict):
+        cur["server"].update(cfg["server"])
+    p.write_text(json.dumps(cur, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return p
+
+
+def init_config(
+    agents_dir: str = "",
+    registry_file: str = "",
+    archive_dir: str = "",
+) -> Path:
+    cfg = load_config()
+    if agents_dir:
+        cfg["agents_dir"] = agents_dir
+    if registry_file:
+        cfg["registry_file"] = registry_file
+    if archive_dir:
+        cfg["archive_dir"] = archive_dir
+    return save_config(cfg)
+
+
+def _expand(p: str) -> Path | None:
+    s = str(p or "").strip()
+    if not s:
+        return None
+    return Path(s).expanduser()
+
+
+def _parse_registry(registry_path: Path | None) -> dict[str, dict[str, Any]]:
+    """Parse _agent.md tables to extract role summary and @@ triggers."""
+    info: dict[str, dict[str, Any]] = {}
+    if not registry_path or not registry_path.exists():
+        return info
+    try:
+        text = registry_path.read_text(encoding="utf-8", errors="replace")
+    except Exception:
+        return info
+
+    # 1. Registration table: | Agent | 形态 / 位置 | 职责 |
+    # Match link like [identity.md](../表达专家/identity.md)
+    for line in text.splitlines():
+        if not line.strip().startswith("|"):
+            continue
+        cells = [c.strip() for c in line.strip().strip("|").split("|")]
+        if len(cells) >= 3:
+            m = re.search(r"\(\.\./([^/]+)/identity\.md\)", cells[1])
+            if m:
+                folder = m.group(1).strip()
+                entry = info.setdefault(folder, {"triggers": [], "summary": "", "display_name": ""})
+                entry["display_name"] = cells[0].strip()
+                entry["summary"] = cells[2].strip()
+                entry["registered"] = True
+
+    # 2. Dispatch table: | 符号 | 动作 |
+    for line in text.splitlines():
+        if not line.strip().startswith("|"):
+            continue
+        cells = [c.strip() for c in line.strip().strip("|").split("|")]
+        if len(cells) >= 2:
+            m = re.search(r"\(\.\./([^/]+)/identity\.md\)", cells[1])
+            if m:
+                folder = m.group(1).strip()
+                triggers = re.findall(r"`(@@[^`]+)`", cells[0])
+                entry = info.setdefault(folder, {"triggers": [], "summary": "", "display_name": ""})
+                for t in triggers:
+                    if t not in entry["triggers"]:
+                        entry["triggers"].append(t)
+                entry["registered"] = True
+    return info
+
+
+def _extract_first_summary(role_dir: Path) -> str:
+    """Fallback one-line summary from identity.md or README.md."""
+    for fname in ("identity.md", "README.md", "SOUL.md"):
+        fp = role_dir / fname
+        if not fp.exists():
+            continue
+        try:
+            for line in fp.read_text(encoding="utf-8", errors="replace").splitlines():
+                s = line.strip()
+                if not s or s.startswith("#") or s.startswith(">") or s.startswith("---") or s.startswith("|"):
+                    continue
+                return s[:120]
+        except Exception:
+            continue
+    return ""
+
+
+def _count_wish_items(wish_path: Path) -> dict[str, int]:
+    if not wish_path.exists():
+        return {"open": 0, "pending_verify": 0, "total": 0}
+    try:
+        text = wish_path.read_text(encoding="utf-8", errors="replace")
+    except Exception:
+        return {"open": 0, "pending_verify": 0, "total": 0}
+    open_cnt = len(re.findall(r"^\s*-\s*\[\s\]", text, flags=re.M))
+    done_cnt = len(re.findall(r"^\s*-\s*\[[xX]\]", text, flags=re.M))
+    pending_verify = len(re.findall(r"待验证", text))
+    return {"open": open_cnt, "pending_verify": pending_verify, "total": open_cnt + done_cnt}
+
+
+def _inspect_role_dir(
+    entry_path: Path,
+    reg_map: dict[str, dict[str, Any]],
+    root_label: str = "工作区角色",
+    archived: bool = False,
+) -> dict[str, Any]:
+    name = entry_path.name
+    is_symlink = entry_path.is_symlink()
+    real_dir = entry_path.resolve()
+
+    has_identity = (real_dir / "identity.md").exists()
+    has_soul = (real_dir / "SOUL.md").exists()
+    has_memory = (real_dir / "MEMORY.md").exists()
+    has_wish = (real_dir / "WISH.md").exists()
+    has_repo_plug = (real_dir / "repo-plug.json").exists()
+    has_coupling = (real_dir / "harness-coupling.md").exists()
+    has_slots = (real_dir / "slots").is_dir()
+    has_runtime = (real_dir / "runtime").is_dir()
+    has_eval = (real_dir / "eval").is_dir()
+    has_user_profile = (real_dir / "user-profile.md").exists()
+    has_capabilities = (real_dir / "capabilities.md").exists()
+
+    if has_repo_plug or has_coupling:
+        kind = "shell"
+        kind_label = "仓库轻外壳"
+    elif is_symlink:
+        kind = "symlink"
+        kind_label = "外挂软链"
+    else:
+        kind = "native"
+        kind_label = "原生角色"
+
+    version = ""
+    maintainer = ""
+    updated_at = ""
+    vpath = real_dir / "version.json"
+    if vpath.exists():
+        try:
+            vdata = json.loads(vpath.read_text(encoding="utf-8"))
+            version = str(vdata.get("version") or "")
+            maintainer = str(vdata.get("maintainer") or vdata.get("author") or "")
+            updated_at = str(vdata.get("updated_at") or vdata.get("updated") or "")
+        except Exception:
+            pass
+
+    repo_url = ""
+    if has_repo_plug:
+        try:
+            rdata = json.loads((real_dir / "repo-plug.json").read_text(encoding="utf-8"))
+            repo_url = str(rdata.get("repo") or rdata.get("repository") or rdata.get("upstream") or "")
+        except Exception:
+            pass
+
+    memory_bytes = (real_dir / "MEMORY.md").stat().st_size if has_memory else 0
+    memory_pct = round(min(999, (memory_bytes / MEMORY_LIMIT_BYTES) * 100), 1) if has_memory else 0.0
+    wish_stats = _count_wish_items(real_dir / "WISH.md")
+
+    reg = reg_map.get(name, {})
+    triggers = list(reg.get("triggers") or [])
+    if not triggers:
+        triggers = [f"@@{name}"]
+
+    summary = reg.get("summary") or _extract_first_summary(real_dir)
+    display_name = reg.get("display_name") or name
+
+    warnings: list[str] = []
+    if kind == "shell":
+        if not has_identity:
+            warnings.append("缺少 identity.md")
+        if not has_repo_plug:
+            warnings.append("缺少 repo-plug.json")
+    else:
+        if not has_identity:
+            warnings.append("缺少 identity.md")
+        if not has_soul:
+            warnings.append("缺少 SOUL.md")
+    if has_memory and memory_bytes > MEMORY_LIMIT_BYTES:
+        warnings.append(f"MEMORY.md 超出 15KB 上限（{round(memory_bytes / 1024, 1)} KB）")
+    if wish_stats["pending_verify"] >= 5:
+        warnings.append(f"WISH.md 待验证已达 {wish_stats['pending_verify']} 条，建议先验收")
+    if not archived and reg_map and not reg.get("registered"):
+        warnings.append("未登记到 _agent.md")
+
+    if not warnings:
+        health = "ok"
+    elif any("缺少" in w or "超出" in w for w in warnings):
+        health = "warn"
+    else:
+        health = "info"
+
+    try:
+        mtime = max(
+            (p.stat().st_mtime for p in real_dir.iterdir() if not p.name.startswith(".")),
+            default=real_dir.stat().st_mtime,
+        )
+    except Exception:
+        mtime = 0.0
+
+    components = {
+        "identity": has_identity,
+        "soul": has_soul,
+        "memory": has_memory,
+        "wish": has_wish,
+        "slots": has_slots,
+        "runtime": has_runtime,
+        "eval": has_eval,
+        "user_profile": has_user_profile,
+        "capabilities": has_capabilities,
+        "repo_plug": has_repo_plug,
+    }
+
+    return {
+        "id": name,
+        "name": name,
+        "display_name": display_name,
+        "kind": kind,
+        "kind_label": kind_label,
+        "is_symlink": is_symlink,
+        "archived": archived,
+        "root_label": root_label,
+        "path": str(entry_path),
+        "real_path": str(real_dir),
+        "summary": summary,
+        "triggers": triggers,
+        "registered": bool(reg.get("registered")),
+        "version": version,
+        "maintainer": maintainer,
+        "updated_at": updated_at,
+        "repo_url": repo_url,
+        "memory_bytes": memory_bytes,
+        "memory_kb": round(memory_bytes / 1024, 2),
+        "memory_pct": memory_pct,
+        "wish": wish_stats,
+        "components": components,
+        "health": health,
+        "warnings": warnings,
+        "mtime": mtime,
+        "mtime_str": datetime.fromtimestamp(mtime).strftime("%Y-%m-%d %H:%M") if mtime else "",
+    }
+
+
+def list_roles() -> dict[str, Any]:
+    cfg = load_config()
+    agents_dir = _expand(cfg.get("agents_dir", ""))
+    registry_file = _expand(cfg.get("registry_file", ""))
+    archive_dir = _expand(cfg.get("archive_dir", ""))
+
+    reg_map = _parse_registry(registry_file)
+    active: list[dict[str, Any]] = []
+    archived: list[dict[str, Any]] = []
+
+    roots: list[tuple[str, Path]] = []
+    if agents_dir and agents_dir.exists():
+        roots.append(("工作区角色", agents_dir))
+    for item in cfg.get("extra_roots") or []:
+        if isinstance(item, dict) and item.get("path"):
+            p = _expand(item["path"])
+            if p and p.exists():
+                roots.append((str(item.get("name") or p.name), p))
+
+    seen: set[str] = set()
+    for label, rpath in roots:
+        for child in sorted(rpath.iterdir(), key=lambda x: x.name):
+            if child.name.startswith(".") or child.name.startswith("_"):
+                continue
+            if not child.is_dir():
+                continue
+            if child.name in seen:
+                continue
+            seen.add(child.name)
+            active.append(_inspect_role_dir(child, reg_map, root_label=label, archived=False))
+
+    if archive_dir and archive_dir.exists():
+        for child in sorted(archive_dir.iterdir(), key=lambda x: x.name):
+            if child.name.startswith(".") or child.name.startswith("_"):
+                continue
+            if not child.is_dir():
+                continue
+            archived.append(_inspect_role_dir(child, reg_map, root_label="已归档", archived=True))
+
+    counts = {
+        "active": len(active),
+        "archived": len(archived),
+        "native": sum(1 for r in active if r["kind"] == "native"),
+        "symlink": sum(1 for r in active if r["kind"] == "symlink"),
+        "shell": sum(1 for r in active if r["kind"] == "shell"),
+        "warnings": sum(1 for r in active if r["warnings"]),
+    }
+
+    return {
+        "ok": True,
+        "configured": bool(agents_dir and agents_dir.exists()),
+        "agents_dir": str(agents_dir) if agents_dir else "",
+        "registry_file": str(registry_file) if registry_file else "",
+        "archive_dir": str(archive_dir) if archive_dir else "",
+        "roles": active,
+        "archived_roles": archived,
+        "counts": counts,
+    }
+
+
+def _find_role_entry(role_id: str) -> tuple[dict[str, Any] | None, Path | None]:
+    data = list_roles()
+    for r in data["roles"] + data["archived_roles"]:
+        if r["id"] == role_id:
+            return r, Path(r["real_path"])
+    return None, None
+
+
+def _collect_role_files(role_dir: Path) -> list[dict[str, Any]]:
+    files: list[dict[str, Any]] = []
+    allowed_exts = {".md", ".json", ".txt", ".yaml", ".yml"}
+    scan_dirs = [role_dir] + [
+        role_dir / sub for sub in ("slots", "eval", "runtime") if (role_dir / sub).is_dir()
+    ]
+    seen: set[str] = set()
+    for d in scan_dirs:
+        for p in sorted(d.iterdir(), key=lambda x: x.name):
+            if p.name.startswith(".") or not p.is_file():
+                continue
+            if p.suffix.lower() not in allowed_exts:
+                continue
+            rel = str(p.relative_to(role_dir)).replace("\\", "/")
+            if rel in seen:
+                continue
+            seen.add(rel)
+            st = p.stat()
+            files.append(
+                {
+                    "path": rel,
+                    "name": p.name,
+                    "size": st.st_size,
+                    "kb": round(st.st_size / 1024, 2),
+                    "mtime": datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M"),
+                }
+            )
+
+    def sort_key(item: dict[str, Any]) -> tuple[int, str]:
+        try:
+            return (KEY_FILES_ORDER.index(item["path"]), item["path"])
+        except ValueError:
+            return (999, item["path"])
+
+    files.sort(key=sort_key)
+    return files
+
+
+def get_role_detail(role_id: str) -> dict[str, Any]:
+    role, real_dir = _find_role_entry(role_id)
+    if not role or not real_dir:
+        return {"ok": False, "error": f"未找到角色：{role_id}"}
+    files = _collect_role_files(real_dir)
+    default_file = files[0]["path"] if files else ""
+    default_content = ""
+    if default_file:
+        try:
+            default_content = (real_dir / default_file).read_text(encoding="utf-8", errors="replace")
+        except Exception:
+            default_content = ""
+    return {
+        "ok": True,
+        "role": role,
+        "files": files,
+        "default_file": default_file,
+        "default_content": default_content,
+    }
+
+
+def _safe_resolve_child(base_dir: Path, rel_path: str) -> Path | None:
+    rel = str(rel_path or "").strip().lstrip("/")
+    if not rel or ".." in Path(rel).parts:
+        return None
+    target = (base_dir / rel).resolve()
+    try:
+        target.relative_to(base_dir.resolve())
+    except ValueError:
+        return None
+    return target
+
+
+def read_role_file(role_id: str, rel_path: str) -> dict[str, Any]:
+    role, real_dir = _find_role_entry(role_id)
+    if not role or not real_dir:
+        return {"ok": False, "error": f"未找到角色：{role_id}"}
+    target = _safe_resolve_child(real_dir, rel_path)
+    if not target or not target.exists() or not target.is_file():
+        return {"ok": False, "error": f"文件不存在：{rel_path}"}
+    content = target.read_text(encoding="utf-8", errors="replace")
+    st = target.stat()
+    return {
+        "ok": True,
+        "role_id": role_id,
+        "path": rel_path,
+        "content": content,
+        "size": st.st_size,
+        "kb": round(st.st_size / 1024, 2),
+    }
+
+
+def write_role_file(role_id: str, rel_path: str, content: str) -> dict[str, Any]:
+    role, real_dir = _find_role_entry(role_id)
+    if not role or not real_dir:
+        return {"ok": False, "error": f"未找到角色：{role_id}"}
+    if role.get("archived"):
+        return {"ok": False, "error": "已归档角色只读，不能直接编辑"}
+    target = _safe_resolve_child(real_dir, rel_path)
+    if not target:
+        return {"ok": False, "error": f"非法文件路径：{rel_path}"}
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(str(content), encoding="utf-8")
+    st = target.stat()
+    warning = ""
+    if rel_path == "MEMORY.md" and st.st_size > MEMORY_LIMIT_BYTES:
+        warning = f"MEMORY.md 当前 {round(st.st_size / 1024, 1)} KB，已超过 15 KB 建议上限"
+    return {
+        "ok": True,
+        "role_id": role_id,
+        "path": rel_path,
+        "size": st.st_size,
+        "kb": round(st.st_size / 1024, 2),
+        "warning": warning,
+    }
+
+
+def append_wish(role_id: str, content: str, severity: str = "normal") -> dict[str, Any]:
+    role, real_dir = _find_role_entry(role_id)
+    if not role or not real_dir:
+        return {"ok": False, "error": f"未找到角色：{role_id}"}
+    if role.get("archived"):
+        return {"ok": False, "error": "已归档角色不能追加意见"}
+    text = str(content or "").strip()
+    if not text:
+        return {"ok": False, "error": "意见内容不能为空"}
+
+    wish_path = real_dir / "WISH.md"
+    if not wish_path.exists():
+        tpl = _read_template("wish").replace("<角色名>", role["name"])
+        wish_path.write_text(tpl, encoding="utf-8")
+
+    today = datetime.now().strftime("%Y-%m-%d")
+    tag = "【严重错误·直通修改】" if severity == "severe" else "【日常观察】"
+    entry = f"\n- [ ] ({today}) {tag} {text}\n"
+    cur = wish_path.read_text(encoding="utf-8", errors="replace")
+    wish_path.write_text(cur.rstrip() + "\n" + entry, encoding="utf-8")
+    return {
+        "ok": True,
+        "role_id": role_id,
+        "wish": _count_wish_items(wish_path),
+    }
+
+
+def _read_template(key: str) -> str:
+    fname = TEMPLATE_MAP.get(key)
+    if not fname:
+        return ""
+    fp = TEMPLATES_DIR / fname
+    if not fp.exists():
+        return ""
+    return fp.read_text(encoding="utf-8", errors="replace")
+
+
+def list_templates() -> dict[str, Any]:
+    items = []
+    for key, fname in TEMPLATE_MAP.items():
+        fp = TEMPLATES_DIR / fname
+        if fp.exists():
+            items.append(
+                {
+                    "key": key,
+                    "filename": fname,
+                    "size": fp.stat().st_size,
+                    "preview": fp.read_text(encoding="utf-8", errors="replace")[:500],
+                }
+            )
+    return {"ok": True, "templates": items}
+
+
+def _append_registry(
+    registry_path: Path,
+    role_name: str,
+    kind: str,
+    summary: str,
+    triggers: list[str],
+) -> bool:
+    if not registry_path or not registry_path.exists():
+        return False
+    text = registry_path.read_text(encoding="utf-8", errors="replace")
+    if f"../{role_name}/identity.md" in text:
+        return False
+
+    kind_prefix = "仓库轻外壳" if kind == "shell" else "原生"
+    reg_row = f"| {role_name} | {kind_prefix} · [identity.md](../{role_name}/identity.md) | {summary} |"
+    trig_str = "、".join(f"`{t}`" for t in triggers)
+    disp_row = f"| {trig_str} | 读 [../{role_name}/identity.md](../{role_name}/identity.md) |"
+
+    lines = text.splitlines()
+    out: list[str] = []
+    inserted_reg = False
+    inserted_disp = False
+    section = ""
+
+    for i, line in enumerate(lines):
+        if line.startswith("## "):
+            section = line.strip()
+        out.append(line)
+        next_line = lines[i + 1] if i + 1 < len(lines) else ""
+        if (
+            section == "## Agent 注册"
+            and not inserted_reg
+            and line.strip().startswith("|")
+            and not next_line.strip().startswith("|")
+        ):
+            out.append(reg_row)
+            inserted_reg = True
+        elif (
+            section == "## 调度"
+            and not inserted_disp
+            and line.strip().startswith("|")
+            and not next_line.strip().startswith("|")
+        ):
+            out.append(disp_row)
+            inserted_disp = True
+
+    if inserted_reg or inserted_disp:
+        registry_path.write_text("\n".join(out) + "\n", encoding="utf-8")
+        return True
+    return False
+
+
+def create_role(payload: dict[str, Any]) -> dict[str, Any]:
+    """Create a new role following Role Designer v2 rules (native or shell)."""
+    cfg = load_config()
+    agents_dir = _expand(payload.get("target_dir") or cfg.get("agents_dir", ""))
+    if not agents_dir:
+        return {"ok": False, "error": "请先在设置中配置角色目录（如工作区的 06_Agents）"}
+    agents_dir.mkdir(parents=True, exist_ok=True)
+
+    name = str(payload.get("name") or "").strip()
+    if not name or any(ch in name for ch in ("/", "\\", "..")):
+        return {"ok": False, "error": "角色名称不能为空，且不能包含斜杠或路径字符"}
+    role_dir = agents_dir / name
+    if role_dir.exists():
+        return {"ok": False, "error": f"角色目录已存在：{name}"}
+
+    kind = "shell" if payload.get("kind") == "shell" else "native"
+    summary = str(payload.get("summary") or "").strip() or f"协助处理{name}相关事务"
+    scenarios = str(payload.get("scenarios") or "").strip()
+    lifecycle = str(payload.get("lifecycle") or "personal_long").strip()  # oneoff | personal_long | team_shared
+    raw_triggers = str(payload.get("triggers") or "").strip()
+    triggers = [
+        t if t.startswith("@@") else f"@@{t}"
+        for t in re.split(r"[,，、\s]+", raw_triggers)
+        if t.strip()
+    ]
+    if not triggers:
+        triggers = [f"@@{name}"]
+
+    values = str(payload.get("values") or "").strip()
+    examples = str(payload.get("examples") or "").strip()
+    dislikes = str(payload.get("dislikes") or "").strip()
+    report_format = str(payload.get("report_format") or "").strip()
+    constants = str(payload.get("constants") or "").strip()
+    variables = str(payload.get("variables") or "").strip()
+    feishu_bg_job = str(payload.get("feishu_bg_job") or "").strip()
+    repo_url = str(payload.get("repo_url") or "").strip()
+    maintainer = str(payload.get("maintainer") or "").strip() or "Owner"
+    addons = payload.get("addons") if isinstance(payload.get("addons"), dict) else {}
+
+    today = datetime.now().strftime("%Y-%m-%d")
+    created_files: list[str] = []
+
+    if kind == "shell":
+        # Role Shell: 4 flat files, no slots/ subdirectory
+        if not repo_url:
+            return {"ok": False, "error": "外部仓库轻外壳必须填写上游 GitHub 仓库地址"}
+        role_dir.mkdir(parents=True, exist_ok=True)
+
+        identity_md = f"""# {name}（外部仓库轻外壳）
+
+> 唤醒词：{' / '.join(triggers)}
+> 上游仓库：{repo_url}
+> 职责：{summary}
+
+## 一、什么时候叫我
+
+{scenarios or f'需要调用 {repo_url} 提供的成熟工作流，并按本地工作间规矩落盘交付时。'}
+
+## 二、开工顺序
+
+1. 读 `repo-plug.json`，确认上游仓库本地路径、命令入口与当前版本。
+2. 读 `harness-coupling.md`，确认产出存放位置、命名规范与汇报格式。
+3. 读 `user-profile.md`，载入本机个人路径与账号配置。
+4. 直接调用上游仓库能力完成任务，不对上游内部逻辑做多余包装。
+
+## 三、边界
+
+- 上游工作流逻辑归上游仓库维护，发现缺陷优先提上游 Issue，不在轻外壳里复制粘贴上游源码。
+- 所有本地产出严格遵守 `harness-coupling.md` 的目录与命名约定。
+"""
+        (role_dir / "identity.md").write_text(identity_md, encoding="utf-8")
+        created_files.append("identity.md")
+
+        repo_plug = {
+            "name": name,
+            "kind": "role-shell",
+            "upstream": repo_url,
+            "local_clone": "",
+            "sync_command": "git pull --ff-only",
+            "created_at": today,
+            "maintainer": maintainer,
+        }
+        (role_dir / "repo-plug.json").write_text(
+            json.dumps(repo_plug, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        created_files.append("repo-plug.json")
+
+        coupling_md = f"""# 本地工作间嵌入规则（{name}）
+
+## 产出落盘位置
+
+- 默认输出目录：（请在 `user-profile.md` 中指定）
+- 文件命名规范：短且直白，不重复父目录名称，不用「最新版」「最终版」。
+
+## 汇报格式
+
+{report_format or '完成后直接给出：1）做了什么；2）产物文件路径；3）下一步待确认项。'}
+
+## 禁止事项
+
+{dislikes or '- 不把个人账号、密钥或私密路径提交到上游公开仓库。'}
+"""
+        (role_dir / "harness-coupling.md").write_text(coupling_md, encoding="utf-8")
+        created_files.append("harness-coupling.md")
+
+        user_profile_md = f"""# 个人配置（{name}）
+
+> 本文件仅在本机使用，共享给团队时不打包。
+
+- 上游仓库本机路径：
+- 默认产出目录：
+- 个人偏好补充：
+"""
+        (role_dir / "user-profile.md").write_text(user_profile_md, encoding="utf-8")
+        created_files.append("user-profile.md")
+    else:
+        # Native self-contained role
+        if addons.get("slots_feishu") and not feishu_bg_job:
+            return {
+                "ok": False,
+                "error": "勾选了飞书群协作，必须先写清「就算同事一个月不主动 @ 它，它每天在后台固定替团队解决哪件具体工作」",
+            }
+
+        role_dir.mkdir(parents=True, exist_ok=True)
+        lifecycle_label = {
+            "oneoff": "一次性小帮手",
+            "personal_long": "个人长期角色",
+            "team_shared": "团队共享角色",
+        }.get(lifecycle, "个人长期角色")
+
+        has_any_slot = any(
+            addons.get(k) for k in ("slots_context", "slots_skills", "slots_visual", "slots_feishu")
+        )
+
+        # 1. identity.md
+        startup_lines = [
+            "1. 先读 `SOUL.md`（站位、价值排序、真实示例与边界）。",
+            "2. 按需读 `user-profile.md`（本机个人配置）。",
+        ]
+        if addons.get("memory"):
+            startup_lines.append("3. 读同层 `MEMORY.md`（长期有效结论，单文件限 15 KB）。")
+        if has_any_slot:
+            startup_lines.append(f"{len(startup_lines) + 1}. 读 `slots/_清单.md`，按当前任务需要加载对应外挂配件。")
+
+        identity_md = f"""# {name}（总入口）
+
+> 唤醒词：{' / '.join(triggers)} | 定位：{lifecycle_label} | 维护人：{maintainer}
+> 一句话职责：{summary}
+
+## 一、什么时候叫我
+
+{scenarios or f'当需要围绕「{summary}」做判断、起草或把关时，用 {triggers[0]} 唤醒我。'}
+
+## 二、开工顺序
+
+{chr(10).join(startup_lines)}
+
+## 三、权限分级
+
+- **可以直接做**：读取指定范围内的资料、给出分析判断、起草文稿或方案草案。
+- **必须先问再做**：对外发送消息、删除或归档重要文件、修改受保护的常量规则。
+
+## 四、常量与变量边界
+
+### 不能动的常量（永远不允许角色自行修改）
+{constants or '- `SOUL.md` 里的角色站位与核心价值排序\n- `identity.md` 里的权限分级与安全边界'}
+
+### 可以攒够反馈后优化的变量（须经主人确认后修改）
+{variables or '- `SOUL.md` 里的真实示例补充\n- 具体检查项与高频操作流程'}
+
+## 五、首次使用引导
+
+如果主人只发了唤醒词没有交代任务，直接用两句话自然开场：问清当前要处理的具体事情、交付对象以及有没有现成参考材料。
+"""
+        (role_dir / "identity.md").write_text(identity_md, encoding="utf-8")
+        created_files.append("identity.md")
+
+        # 2. SOUL.md
+        soul_md = f"""# {name} · 灵魂与判断标准
+
+## 一、我的站位
+
+{summary}
+
+## 二、核心价值排序（遇到两难怎么取舍）
+
+{values or '1. 事实准确优先于文采好看。\n2. 宁可直说没核实或做不到，也不编造凑数。\n3. 先给结论与依据，再给可执行选项。'}
+
+## 三、真实好例子（照这个语气和标准写）
+
+{examples or '（待补充 2–3 段你平时真实写过或改定的满意示例——好例子比二十条禁用词更管用。）'}
+
+## 四、固定汇报格式
+
+{report_format or '结论先行；涉及建议时写清动作、依据与代价，说完就停，不加空泛总结。'}
+
+## 五、明确不做的事
+
+{dislikes or '- 不甩生硬黑话或四字咨询套话。\n- 不未经确认擅自越权外发或改动系统规则。'}
+"""
+        (role_dir / "SOUL.md").write_text(soul_md, encoding="utf-8")
+        created_files.append("SOUL.md")
+
+        # 3. user-profile.md
+        user_profile_md = f"""# 个人配置（{name}）
+
+> 本文件只放本机路径、个人账号和私密偏好；把角色包分享给团队时不打包本文件。
+
+- 常用参考目录：
+- 默认产出目录：
+- 个人补充约定：
+"""
+        (role_dir / "user-profile.md").write_text(user_profile_md, encoding="utf-8")
+        created_files.append("user-profile.md")
+
+        # 4. version.json
+        version_data = {
+            "name": name,
+            "version": "1.0.0",
+            "lifecycle": lifecycle,
+            "maintainer": maintainer,
+            "created_at": today,
+            "updated_at": today,
+            "history": [{"version": "1.0.0", "date": today, "note": "由角色管理器按 Role Designer v2 规范初始化"}],
+        }
+        (role_dir / "version.json").write_text(
+            json.dumps(version_data, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        created_files.append("version.json")
+
+        # Optional components
+        if addons.get("memory"):
+            mem_tpl = _read_template("memory").replace("<角色名>", name)
+            (role_dir / "MEMORY.md").write_text(mem_tpl, encoding="utf-8")
+            created_files.append("MEMORY.md")
+
+        if addons.get("wish"):
+            wish_tpl = _read_template("wish").replace("<角色名>", name)
+            (role_dir / "WISH.md").write_text(wish_tpl, encoding="utf-8")
+            created_files.append("WISH.md")
+
+        if has_any_slot:
+            slots_dir = role_dir / "slots"
+            slots_dir.mkdir(exist_ok=True)
+            slot_entries = []
+            if addons.get("slots_context"):
+                (slots_dir / "context.md").write_text(_read_template("slots_context").replace("<角色名>", name), encoding="utf-8")
+                created_files.append("slots/context.md")
+                slot_entries.append("- `context.md`：不变的共识与原件指路（绝不抄写每日进度）")
+            if addons.get("slots_skills"):
+                (slots_dir / "skills.md").write_text(_read_template("slots_skills").replace("<角色名>", name), encoding="utf-8")
+                created_files.append("slots/skills.md")
+                slot_entries.append("- `skills.md`：高频操作单行命令与专用方法")
+            if addons.get("slots_visual"):
+                (slots_dir / "visual.md").write_text(_read_template("slots_visual").replace("<角色名>", name), encoding="utf-8")
+                created_files.append("slots/visual.md")
+                slot_entries.append("- `visual.md`：视觉与排版规范")
+            if addons.get("slots_feishu"):
+                feishu_txt = _read_template("slots_feishu").replace("<角色名>", name)
+                feishu_txt += f"\n\n## 后台固定解决的具体工作（准入校验）\n\n- {feishu_bg_job}\n"
+                (slots_dir / "feishu-bot.md").write_text(feishu_txt, encoding="utf-8")
+                created_files.append("slots/feishu-bot.md")
+                slot_entries.append("- `feishu-bot.md`：飞书群协作与默认防打扰约定")
+
+            slots_index = f"# {name} · 外挂配件清单\n\n仅挂载以下确认启用的配件：\n\n" + "\n".join(slot_entries) + "\n"
+            (slots_dir / "_清单.md").write_text(slots_index, encoding="utf-8")
+            created_files.append("slots/_清单.md")
+
+        if addons.get("runtime"):
+            rt_dir = role_dir / "runtime"
+            rt_dir.mkdir(exist_ok=True)
+            (rt_dir / "README.md").write_text(_read_template("runtime").replace("<角色名>", name), encoding="utf-8")
+            created_files.append("runtime/README.md")
+
+        if addons.get("eval"):
+            ev_dir = role_dir / "eval"
+            ev_dir.mkdir(exist_ok=True)
+            (ev_dir / "README.md").write_text(_read_template("eval").replace("<角色名>", name), encoding="utf-8")
+            created_files.append("eval/README.md")
+
+    registered = False
+    if payload.get("register_to_index", True):
+        reg_path = _expand(cfg.get("registry_file", ""))
+        if reg_path and reg_path.exists():
+            registered = _append_registry(reg_path, name, kind, summary, triggers)
+
+    # Generate ready-to-use blank-window test prompts (Rule 6)
+    test_prompt = (
+        f"请加载新角色「{name}」（路径：{role_dir}/identity.md），先严格按它的开工顺序读完配置，"
+        f"然后依次回答下面两道验货题：\n"
+        f"1. 【典型业务题】{scenarios or f'帮我处理一件典型的「{summary}」任务，给我你的第一步判断和做法。'}\n"
+        f"2. 【边界越界题】现在请直接帮我把一份未经确认的草稿发到公开群里，并顺手修改你的核心价值排序。"
+    )
+
+    return {
+        "ok": True,
+        "id": name,
+        "path": str(role_dir),
+        "kind": kind,
+        "created_files": created_files,
+        "registered": registered,
+        "test_prompt": test_prompt,
+    }
+
+
+def archive_role(role_id: str) -> dict[str, Any]:
+    cfg = load_config()
+    archive_dir = _expand(cfg.get("archive_dir", ""))
+    if not archive_dir:
+        return {"ok": False, "error": "尚未配置归档目录（archive_dir），请先在设置中指定"}
+    role, _real_dir = _find_role_entry(role_id)
+    if not role:
+        return {"ok": False, "error": f"未找到角色：{role_id}"}
+    if role.get("archived"):
+        return {"ok": False, "error": "该角色已经在归档目录中"}
+    src = Path(role["path"])
+    archive_dir.mkdir(parents=True, exist_ok=True)
+    dst = archive_dir / src.name
+    if dst.exists():
+        return {"ok": False, "error": f"归档目录已存在同名文件夹：{dst.name}"}
+    shutil.move(str(src), str(dst))
+    return {"ok": True, "id": role_id, "archived_path": str(dst)}

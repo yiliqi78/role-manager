@@ -1,0 +1,326 @@
+// Role Manager Sidecar daemon:
+// 1. Mounts left-sidebar "角色管理器" entry + Shadow DOM popover via CDP
+// 2. Bridges role inventory, file editing, wish log, and Role Designer v2 creation to ~/.role-manager HTTP API
+// 3. Connects to Antigravity ConversationService to launch role sessions, blank-window evals, and guided interviews
+import { execFile } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { createRequire } from 'node:module';
+
+const require = createRequire(import.meta.url);
+const cdp = require('../../src/cdp.cjs');
+
+const API_INFO_PATH = path.join(os.homedir(), '.role-manager', 'api.json');
+const POLL_MS = 2500;
+const sessions = new Map();
+let shuttingDown = false;
+let lastCounts = null;
+let sseAbort = null;
+
+function readApiInfo() {
+  try {
+    const raw = JSON.parse(fs.readFileSync(API_INFO_PATH, 'utf8'));
+    if (raw && raw.port && raw.token) return raw;
+  } catch {}
+  return null;
+}
+
+async function callCore(method, reqPath, query = null, body = null) {
+  const info = readApiInfo();
+  if (!info) {
+    return { ok: false, offline: true, error: '后台服务未启动，请先运行 role-manager install-launchd' };
+  }
+  const qs = new URLSearchParams();
+  if (query && typeof query === 'object') {
+    for (const [k, v] of Object.entries(query)) {
+      if (v !== undefined && v !== null && v !== '') qs.set(k, String(v));
+    }
+  }
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+  const url = `http://127.0.0.1:${info.port}${reqPath}${suffix}`;
+  try {
+    const res = await fetch(url, {
+      method,
+      headers: {
+        'X-Role-Token': String(info.token),
+        ...(method !== 'GET' ? { 'Content-Type': 'application/json' } : {}),
+      },
+      body: method !== 'GET' && body !== null ? JSON.stringify(body) : undefined,
+      signal: AbortSignal.timeout(30000),
+    });
+    return await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
+  } catch (err) {
+    return { ok: false, offline: true, error: `无法连接本地内核：${err?.message || err}` };
+  }
+}
+
+async function callConversationService(methodName, payload = {}) {
+  const lsAddr = process.env.ANTIGRAVITY_LS_ADDRESS;
+  const csrf = process.env.ANTIGRAVITY_CSRF_TOKEN;
+  if (!lsAddr || !csrf) {
+    return { ok: false, error: '未检测到 Antigravity 语言服务环境变量' };
+  }
+  try {
+    const res = await fetch(`http://${lsAddr}/product.v1.ConversationService/${methodName}`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Connect-Protocol-Version': '1',
+        'x-antigravity-csrf-token': csrf,
+      },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(15000),
+    });
+    const data = await res.json().catch(() => null);
+    if (!res.ok) return { ok: false, error: data?.message || `HTTP ${res.status}` };
+    return { ok: true, data };
+  } catch (err) {
+    return { ok: false, error: String(err?.message || err) };
+  }
+}
+
+async function createAntigravityConversation({ title, prompt }) {
+  const projectId = process.env.ANTIGRAVITY_PROJECT_ID || '';
+  const reqBody = {
+    title: String(title || '来自角色管理器的新会话').slice(0, 40),
+    model: 'flash',
+    tags: ['role-manager'],
+    prompt: [{ text: String(prompt || '') }],
+  };
+  if (projectId) reqBody.projectId = projectId;
+
+  const res = await callConversationService('CreateConversation', reqBody);
+  let convId = '';
+  if (res.ok && res.data) {
+    convId = String(res.data?.conversation?.id || res.data?.conversationId || res.data?.id || '');
+  }
+
+  if (!convId) {
+    const agyBin = [
+      path.join(os.homedir(), '.local/bin/agy'),
+      '/usr/local/bin/agy',
+      '/opt/homebrew/bin/agy',
+    ].find((p) => fs.existsSync(p));
+    if (agyBin) {
+      convId = await new Promise((resolve) => {
+        execFile(
+          agyBin,
+          ['--output-format', 'json', '--print-timeout', '45s', '-p', String(prompt || '')],
+          { timeout: 50000, maxBuffer: 4 * 1024 * 1024 },
+          (_err, stdout) => {
+            const s = String(stdout || '');
+            const idx = s.indexOf('{');
+            if (idx >= 0) {
+              try {
+                const obj = JSON.parse(s.slice(idx));
+                resolve(String(obj.conversation_id || ''));
+                return;
+              } catch {}
+            }
+            resolve('');
+          },
+        );
+      });
+    }
+  }
+
+  if (!convId) {
+    return { ok: false, error: res.error || '无法创建新会话，请确认 Antigravity 语言服务在线' };
+  }
+  return { ok: true, conversation_id: convId };
+}
+
+async function handleRpc(action, payload = {}) {
+  switch (action) {
+    case 'health': {
+      const res = await callCore('GET', '/api/health');
+      if (res?.ok && res.counts) lastCounts = res.counts;
+      return res;
+    }
+    case 'config_get':
+      return callCore('GET', '/api/config');
+    case 'config_save':
+      return callCore('POST', '/api/config', null, payload);
+    case 'roles_list': {
+      const res = await callCore('GET', '/api/roles');
+      if (res?.ok && res.counts) lastCounts = res.counts;
+      return res;
+    }
+    case 'role_detail':
+      return callCore('GET', `/api/roles/${encodeURIComponent(String(payload.id || ''))}`);
+    case 'role_file_read':
+      return callCore(
+        'GET',
+        `/api/roles/${encodeURIComponent(String(payload.id || ''))}/file`,
+        { path: payload.path || '' },
+      );
+    case 'role_file_write':
+      return callCore(
+        'PUT',
+        `/api/roles/${encodeURIComponent(String(payload.id || ''))}/file`,
+        null,
+        { path: payload.path || '', content: payload.content ?? '' },
+      );
+    case 'role_wish_add':
+      return callCore(
+        'POST',
+        `/api/roles/${encodeURIComponent(String(payload.id || ''))}/wish`,
+        null,
+        { content: payload.content || '', severity: payload.severity || 'normal' },
+      );
+    case 'role_create':
+      return callCore('POST', '/api/roles', null, payload);
+    case 'role_archive':
+      return callCore('POST', `/api/roles/${encodeURIComponent(String(payload.id || ''))}/archive`, null, {});
+    case 'templates_list':
+      return callCore('GET', '/api/templates');
+    case 'start_conversation':
+      return createAntigravityConversation(payload);
+    default:
+      return { ok: false, error: `未知操作：${action}` };
+  }
+}
+
+async function broadcastCounts(counts) {
+  if (!counts) return;
+  lastCounts = counts;
+  const expr = `if (window.__roleManager && typeof window.__roleManager.onCounts === 'function') window.__roleManager.onCounts(${JSON.stringify(counts)});`;
+  for (const entry of sessions.values()) {
+    try { await entry.session.evaluate(expr); } catch {}
+  }
+}
+
+async function attachWindow(target) {
+  const id = target.id || target.webSocketDebuggerUrl;
+  if (sessions.has(id)) return;
+  let session;
+  try {
+    session = await cdp.CdpSession.connect(target.webSocketDebuggerUrl);
+  } catch {
+    return;
+  }
+  const mainContexts = new Set();
+  const entry = { session, mainContexts };
+  sessions.set(id, entry);
+  session.onClose = () => sessions.delete(id);
+
+  session.on('Runtime.executionContextCreated', (p) => {
+    if (p?.context?.auxData?.isDefault === true) mainContexts.add(p.context.id);
+  });
+  session.on('Runtime.executionContextDestroyed', (p) => {
+    if (p?.executionContextId) mainContexts.delete(p.executionContextId);
+  });
+  session.on('Runtime.executionContextsCleared', () => mainContexts.clear());
+
+  session.on('Runtime.bindingCalled', async (params) => {
+    if (!params || params.name !== cdp.BINDING_NAME) return;
+    if (mainContexts.size > 0 && !mainContexts.has(params.executionContextId)) return;
+    let req;
+    try { req = JSON.parse(String(params.payload || '{}')); } catch { return; }
+    const result = await handleRpc(req.action, req.payload || {}).catch((err) => ({
+      ok: false,
+      error: String(err?.message || err),
+    }));
+    const cbExpr = `if (window.__roleManager && typeof window.__roleManager._resolve === 'function') window.__roleManager._resolve(${JSON.stringify(req.id)}, ${JSON.stringify(result)});`;
+    try { await session.evaluate(cbExpr); } catch {}
+  });
+
+  try {
+    await session.send('Page.enable');
+    await session.send('Runtime.enable');
+    await session.send('Runtime.addBinding', { name: cdp.BINDING_NAME });
+    if (!lastCounts) {
+      const h = await callCore('GET', '/api/health');
+      if (h?.ok && h.counts) lastCounts = h.counts;
+    }
+    const { script } = cdp.buildInjectionSource(lastCounts);
+    await session.send('Page.addScriptToEvaluateOnNewDocument', { source: script });
+    await session.evaluate(script);
+  } catch {
+    sessions.delete(id);
+    session.close();
+  }
+}
+
+async function ensureInjected(entry) {
+  const { script, codeHash } = cdp.buildInjectionSource(lastCounts || {});
+  try {
+    const check = await entry.session.evaluate('window.__roleManager && window.__roleManager.codeHash || ""');
+    const curHash = String(check?.result?.value || '');
+    if (curHash === codeHash) return;
+    await entry.session.send('Runtime.addBinding', { name: cdp.BINDING_NAME });
+    await entry.session.evaluate(script);
+  } catch {}
+}
+
+async function pollWindows() {
+  if (shuttingDown) return;
+  const port = cdp.readActivePort();
+  if (!port) return;
+  let targets = [];
+  try { targets = await cdp.listWorkbenchTargets(port); } catch { return; }
+  for (const t of targets) {
+    const id = t.id || t.webSocketDebuggerUrl;
+    if (!sessions.has(id)) {
+      await attachWindow(t);
+    } else {
+      await ensureInjected(sessions.get(id));
+    }
+  }
+}
+
+async function sseLoop() {
+  while (!shuttingDown) {
+    const info = readApiInfo();
+    if (!info) {
+      await new Promise((r) => setTimeout(r, 3000));
+      continue;
+    }
+    try {
+      sseAbort = new AbortController();
+      const res = await fetch(`http://127.0.0.1:${info.port}/api/events`, {
+        headers: { 'X-Role-Token': String(info.token) },
+        signal: sseAbort.signal,
+      });
+      if (!res.ok || !res.body) throw new Error(`SSE HTTP ${res.status}`);
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buf = '';
+      while (!shuttingDown) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+        let idx;
+        while ((idx = buf.indexOf('\n\n')) !== -1) {
+          const block = buf.slice(0, idx);
+          buf = buf.slice(idx + 2);
+          for (const line of block.split('\n')) {
+            if (line.startsWith('data:')) {
+              try {
+                const payload = JSON.parse(line.slice(5).trim());
+                if (payload?.counts) await broadcastCounts(payload.counts);
+              } catch {}
+            }
+          }
+        }
+      }
+    } catch {
+      await new Promise((r) => setTimeout(r, 3000));
+    }
+  }
+}
+
+const pollTimer = setInterval(pollWindows, POLL_MS);
+pollWindows();
+sseLoop();
+
+function shutdown() {
+  shuttingDown = true;
+  clearInterval(pollTimer);
+  try { sseAbort?.abort(); } catch {}
+  for (const entry of sessions.values()) entry.session.close();
+  process.exit(0);
+}
+process.on('SIGTERM', shutdown);
+process.on('SIGINT', shutdown);
