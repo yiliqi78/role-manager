@@ -231,7 +231,12 @@
 .rm-avatar {
   width: 34px; height: 34px; border-radius: 10px; flex: none;
   display: flex; align-items: center; justify-content: center;
-  font-size: 14px; font-weight: 650; letter-spacing: 0;
+  font-size: 13.5px; font-weight: 600; letter-spacing: 0;
+  background: var(--bg2); color: var(--fg2);
+  border: 1px solid var(--line); overflow: hidden;
+}
+.rm-avatar-img {
+  width: 100%; height: 100%; object-fit: cover; display: block;
 }
 .rm-card-info { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
 .rm-card-name {
@@ -294,14 +299,17 @@
 .rm-ftab.active {
   background: var(--acc-soft); color: var(--acc); border-color: var(--acc-line); font-weight: 600;
 }
-.rm-ftab[data-tip]:hover::after {
-  content: attr(data-tip);
-  position: absolute; left: 50%; bottom: calc(100% + 7px); transform: translateX(-50%);
-  z-index: 50; pointer-events: none;
-  padding: 5px 9px; border-radius: 8px; white-space: nowrap;
-  background: var(--fg); color: var(--bg); font-size: 11.5px; font-weight: 400; line-height: 1.35;
-  box-shadow: 0 6px 18px rgba(var(--shade), .22);
+
+/* Global clamped tooltip (never clipped by left/right pane overflow) */
+.rm-tip {
+  position: absolute; z-index: 80; pointer-events: none;
+  max-width: 320px; padding: 6px 10px; border-radius: 9px;
+  background: var(--fg); color: var(--bg);
+  font-size: 11.5px; font-weight: 400; line-height: 1.45;
+  box-shadow: 0 8px 22px rgba(var(--shade), .24);
+  white-space: normal; word-break: break-word;
 }
+.rm-tip[hidden] { display: none !important; }
 
 .rm-editor-wrap { display: flex; flex-direction: column; flex: 1; min-height: 250px; gap: 6px; }
 .rm-editor-bar { display: flex; align-items: center; justify-content: space-between; font-size: 11.5px; color: var(--fg3); gap: 8px; }

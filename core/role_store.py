@@ -7,7 +7,9 @@ All personal paths live in ~/.role-manager/config.json — never hardcoded in so
 
 from __future__ import annotations
 
+import base64
 import json
+import mimetypes
 import os
 import re
 import shutil
@@ -198,6 +200,27 @@ def _count_wish_items(wish_path: Path) -> dict[str, int]:
     return {"open": open_cnt, "pending_verify": pending_verify, "total": open_cnt + done_cnt}
 
 
+def _find_avatar_data(role_name: str, real_dir: Path) -> str:
+    """Return data URI for role avatar if present in role dir or ~/.role-manager/avatars/."""
+    candidates: list[Path] = []
+    for ext in (".png", ".webp", ".jpg", ".jpeg"):
+        candidates.append(real_dir / f"avatar{ext}")
+        candidates.append(data_dir() / "avatars" / f"{role_name}{ext}")
+    for fp in candidates:
+        if fp.exists() and fp.is_file():
+            try:
+                raw = fp.read_bytes()
+                if len(raw) > 2 * 1024 * 1024:
+                    continue
+                mime, _ = mimetypes.guess_type(str(fp))
+                mime = mime or "image/png"
+                b64 = base64.b64encode(raw).decode("ascii")
+                return f"data:{mime};base64,{b64}"
+            except Exception:
+                continue
+    return ""
+
+
 def _inspect_role_dir(
     entry_path: Path,
     reg_map: dict[str, dict[str, Any]],
@@ -334,6 +357,7 @@ def _inspect_role_dir(
         "components": components,
         "health": health,
         "warnings": warnings,
+        "avatar_data": _find_avatar_data(name, real_dir),
         "mtime": mtime,
         "mtime_str": datetime.fromtimestamp(mtime).strftime("%Y-%m-%d %H:%M") if mtime else "",
     }

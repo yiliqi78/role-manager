@@ -8,17 +8,6 @@
     { id: 'night', label: '暗夜' },
   ];
 
-  const AVATAR_PALETTES = [
-    { bg: '#e8f1fe', fg: '#1d61d1' },
-    { bg: '#e4f2ea', fg: '#1f7a53' },
-    { bg: '#fef3c7', fg: '#b45309' },
-    { bg: '#f3e8ff', fg: '#7c3aed' },
-    { bg: '#fce7f3', fg: '#be185d' },
-    { bg: '#e0f2fe', fg: '#0369a1' },
-    { bg: '#ffedd5', fg: '#c2410c' },
-    { bg: '#ecfccb', fg: '#4d7c0f' },
-  ];
-
   const DOC_HINTS = {
     'identity.md': '角色总入口：定义唤醒方式、开工读取顺序、权限分级与常量变量边界',
     'soul.md': '角色灵魂：定义站位、价值排序、真实好例子、汇报格式与明确不做的事',
@@ -62,15 +51,17 @@
       .replace(/"/g, '&quot;');
   }
 
-  function avatarInfo(name) {
-    const clean = String(name || '?').trim();
+  function renderAvatar(role, size = 34) {
+    const clean = String(role?.name || '?').trim();
     const parts = clean.split(/[-—·\s]+/).filter(Boolean);
     const pick = parts.length > 1 ? parts[parts.length - 1] : clean;
-    const ch = Array.from(pick)[0] || '?';
-    let hash = 0;
-    for (let i = 0; i < clean.length; i++) hash = (hash * 31 + clean.charCodeAt(i)) >>> 0;
-    const pal = AVATAR_PALETTES[hash % AVATAR_PALETTES.length];
-    return { ch: ch.toUpperCase(), bg: pal.bg, fg: pal.fg };
+    const ch = (Array.from(pick)[0] || '?').toUpperCase();
+    const radius = size <= 30 ? 9 : 10;
+    const style = `width:${size}px;height:${size}px;border-radius:${radius}px;`;
+    if (role?.avatar_data) {
+      return `<span class="rm-avatar" style="${style}"><img class="rm-avatar-img" src="${esc(role.avatar_data)}" alt="${esc(clean)}" /></span>`;
+    }
+    return `<span class="rm-avatar" style="${style}">${esc(ch)}</span>`;
   }
 
   function fileTooltip(relPath) {
@@ -637,7 +628,6 @@
       }
       const r = state.detail.role;
       const files = state.detail.files || [];
-      const av = avatarInfo(r.name);
       const compLabels = [
         ['identity', 'identity'],
         ['soul', 'SOUL'],
@@ -655,7 +645,7 @@
           <div class="rm-detail-hd">
             <div class="rm-detail-row">
               <div style="display:flex;align-items:center;gap:9px;flex-wrap:wrap;">
-                <span class="rm-avatar" style="width:30px;height:30px;border-radius:9px;font-size:13px;background:${av.bg};color:${av.fg};">${esc(av.ch)}</span>
+                ${renderAvatar(r, 30)}
                 <span class="rm-detail-title">${esc(r.name)}</span>
                 <span class="rm-pill ${r.kind === 'shell' ? 'blue' : ''}">${esc(r.kind_label)}</span>
                 ${r.version ? `<span class="rm-pill">v${esc(r.version)}</span>` : ''}
@@ -717,7 +707,7 @@
             ${files.map((f) => {
               const tip = fileTooltip(f.path);
               return `
-                <button type="button" class="rm-ftab ${state.activeFile === f.path ? 'active' : ''}" data-file="${esc(f.path)}" ${tip ? `data-tip="${esc(tip)}" title="${esc(tip)}"` : ''}>
+                <button type="button" class="rm-ftab ${state.activeFile === f.path ? 'active' : ''}" data-file="${esc(f.path)}" ${tip ? `data-tip="${esc(tip)}"` : ''}>
                   ${esc(f.path)} <span style="opacity:.6;font-size:10.5px;">${f.kb}K</span>
                 </button>
               `;
@@ -786,18 +776,15 @@
               </div>
             </div>
             <div class="rm-list" data-scroll-key="list">
-              ${list.length ? list.map((r) => {
-                const av = avatarInfo(r.name);
-                return `
+              ${list.length ? list.map((r) => `
                   <button type="button" class="rm-card ${state.view === 'detail' && state.selectedId === r.id ? 'active' : ''}" data-role="${esc(r.id)}">
-                    <span class="rm-avatar" style="background:${av.bg};color:${av.fg};">${esc(av.ch)}</span>
+                    ${renderAvatar(r, 34)}
                     <span class="rm-card-info">
                       <span class="rm-card-name">${esc(r.name)}</span>
                       <span class="rm-card-sum">${esc(r.summary || '暂无描述')}</span>
                     </span>
                   </button>
-                `;
-              }).join('') : '<div class="rm-empty" style="padding:20px;">没有匹配的角色</div>'}
+                `).join('') : '<div class="rm-empty" style="padding:20px;">没有匹配的角色</div>'}
             </div>
           </div>
 
@@ -806,6 +793,7 @@
           </div>
         </div>
 
+        <div class="rm-tip" hidden></div>
         <div class="rm-toast" ${state.toastText ? '' : 'hidden'}>${esc(state.toastText)}</div>
         ${!standalone ? '<div class="rm-rz rm-rz-e" data-rz="e"></div><div class="rm-rz rm-rz-s" data-rz="s"></div><div class="rm-rz rm-rz-se" data-rz="se"></div>' : ''}
       `;
@@ -1001,6 +989,36 @@
         saveCurrentFile();
       }
     });
+
+    // Global clamped tooltip positioning (never clipped by pane boundaries)
+    function hideTip() {
+      const tipEl = shell.querySelector('.rm-tip');
+      if (tipEl) tipEl.hidden = true;
+    }
+    shell.addEventListener('mouseover', (e) => {
+      const btn = e.target.closest('[data-tip]');
+      if (!btn) return;
+      const text = btn.getAttribute('data-tip');
+      const tipEl = shell.querySelector('.rm-tip');
+      if (!text || !tipEl) return;
+      tipEl.textContent = text;
+      tipEl.hidden = false;
+      const sr = shell.getBoundingClientRect();
+      const br = btn.getBoundingClientRect();
+      const tr = tipEl.getBoundingClientRect();
+      let left = (br.left - sr.left) + (br.width - tr.width) / 2;
+      left = Math.max(12, Math.min(left, sr.width - tr.width - 12));
+      let top = (br.top - sr.top) - tr.height - 8;
+      if (top < 12) top = (br.bottom - sr.top) + 8;
+      tipEl.style.left = `${Math.round(left)}px`;
+      tipEl.style.top = `${Math.round(top)}px`;
+    });
+    shell.addEventListener('mouseout', (e) => {
+      const btn = e.target.closest('[data-tip]');
+      if (!btn) return;
+      if (!btn.contains(e.relatedTarget)) hideTip();
+    });
+    shell.addEventListener('scroll', hideTip, true);
 
     // Drag & resize (popover mode)
     if (!standalone) {
