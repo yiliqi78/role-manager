@@ -8,6 +8,21 @@
     { id: 'night', label: '暗夜' },
   ];
 
+  const ORDER_KEY = 'rm-role-order-v1';
+
+  function loadRoleOrder() {
+    try {
+      const arr = JSON.parse(localStorage.getItem(ORDER_KEY) || '[]');
+      return Array.isArray(arr) ? arr.filter((x) => typeof x === 'string') : [];
+    } catch {
+      return [];
+    }
+  }
+
+  function saveRoleOrder(order) {
+    try { localStorage.setItem(ORDER_KEY, JSON.stringify(order)); } catch {}
+  }
+
   const NATIVE_MODULES = [
     { key: 'identity', label: '总入口', path: 'identity.md', desc: '唤醒方式、开工顺序、权限分级与常量变量边界' },
     { key: 'soul', label: '灵魂', path: 'SOUL.md', desc: '站位、价值排序、真实好例子与明确不做的事' },
@@ -83,13 +98,12 @@
       .replace(/"/g, '&quot;');
   }
 
-  function renderAvatar(role, size = 34) {
+  function renderAvatar(role, size = 36) {
     const clean = String(role?.name || '?').trim();
     const parts = clean.split(/[-—·\s]+/).filter(Boolean);
     const pick = parts.length > 1 ? parts[parts.length - 1] : clean;
     const ch = (Array.from(pick)[0] || '?').toUpperCase();
-    const radius = size <= 30 ? 9 : 10;
-    const style = `width:${size}px;height:${size}px;border-radius:${radius}px;`;
+    const style = `width:${size}px;height:${size}px;`;
     if (role?.avatar_data) {
       return `<span class="rm-avatar" style="${style}"><img class="rm-avatar-img" src="${esc(role.avatar_data)}" alt="${esc(clean)}" /></span>`;
     }
@@ -298,7 +312,7 @@
   }
 
   window.createRoleManagerUI = function createRoleManagerUI(opts) {
-    const { mount, rpc, standalone = false, getAnchorRect, onNavigate, onOpenChange, onCountsChange } = opts;
+    const { mount, rpc, standalone = false, getAnchorRect, onNavigate, onSendToSession, onOpenChange, onCountsChange } = opts;
 
     const state = {
       open: Boolean(standalone),
@@ -321,6 +335,14 @@
       showWishInput: false,
       wishText: '',
       wishSeverity: 'normal',
+      showAvatarInput: false,
+      avatarPrompt: '',
+      avatarBusy: false,
+      showRenameInput: false,
+      renameDraft: '',
+      renaming: false,
+      roleOrder: loadRoleOrder(),
+      suppressClickUntil: 0,
       draft: defaultDraft(),
       config: { agents_dir: '', registry_file: '', archive_dir: '' },
       busy: false,
@@ -431,6 +453,7 @@
       state.fileDirty = false;
       state.editMode = false;
       state.showWishInput = false;
+      state.showRenameInput = false;
       state.openMenu = '';
       const res = await rpc('role_detail', { id: roleId });
       if (!res?.ok) {
@@ -520,6 +543,41 @@
       }
     }
 
+    async function submitRename() {
+      const r = state.detail?.role;
+      if (!r || state.renaming) return;
+      const newName = (state.renameDraft || '').trim();
+      if (!newName) {
+        toast('请输入新的角色名称');
+        return;
+      }
+      if (newName === r.name) {
+        state.showRenameInput = false;
+        render();
+        return;
+      }
+      state.renaming = true;
+      render();
+      const res = await rpc('role_rename', { id: r.id, new_name: newName });
+      state.renaming = false;
+      if (!res?.ok) {
+        toast(res?.error || '重命名失败');
+        render();
+        return;
+      }
+      if (state.roleOrder.includes(res.old_id)) {
+        state.roleOrder = state.roleOrder.map((x) => (x === res.old_id ? res.new_id : x));
+        saveRoleOrder(state.roleOrder);
+      }
+      state.showRenameInput = false;
+      state.renameDraft = '';
+      state.selectedId = res.new_id;
+      await loadRoles(false);
+      await loadDetail(res.new_id);
+      toast(`已重命名为「${res.new_name}」，正在打开联动会话…`);
+      await launchConversation(`重命名联动：${res.old_name} → ${res.new_name}`, res.relink_prompt);
+    }
+
     async function submitCreateRole() {
       const d = state.draft;
       state.busy = true;
@@ -560,11 +618,18 @@
     function filteredList() {
       const src = state.filter === 'archived' ? state.archivedRoles : state.roles;
       const q = state.query.trim().toLowerCase();
-      return src.filter((r) => {
+      const list = src.filter((r) => {
         if (state.filter !== 'all' && state.filter !== 'archived' && r.kind !== state.filter) return false;
         if (!q) return true;
         const hay = `${r.name} ${r.display_name} ${r.summary} ${(r.triggers || []).join(' ')}`.toLowerCase();
         return hay.includes(q);
+      });
+      if (!state.roleOrder.length) return list;
+      const idxMap = new Map(state.roleOrder.map((id, i) => [id, i]));
+      return list.slice().sort((a, b) => {
+        const ia = idxMap.has(a.id) ? idxMap.get(a.id) : 1e9;
+        const ib = idxMap.has(b.id) ? idxMap.get(b.id) : 1e9;
+        return ia - ib;
       });
     }
 
@@ -760,6 +825,7 @@
             </div>
             <div class="rm-actions">
               <button type="button" class="rm-btn primary" data-action="launch_eval_new">新开窗口试考（测边界）</button>
+              <button type="button" class="rm-btn" data-action="gen_created_avatar" ${state.avatarBusy ? 'disabled' : ''}>${state.avatarBusy ? '正在生成头像…' : '生成角色头像'}</button>
               <button type="button" class="rm-btn" data-action="view_created_role">查看并编辑刚建好的角色</button>
               <button type="button" class="rm-btn ghost" data-action="reset_wizard">再建一个新角色</button>
             </div>
@@ -769,7 +835,7 @@
 
       return `
         <div class="rm-pane" data-scroll-key="wizard">
-          <div class="rm-detail-hd">
+          <div class="rm-panel-card">
             <div class="rm-detail-row">
               <div class="rm-detail-title">手动创建角色</div>
               <button type="button" class="rm-btn ghost sm" data-action="close_subview">返回</button>
@@ -779,8 +845,8 @@
                 <button type="button" class="rm-step ${d.step === s.n ? 'active' : (d.step > s.n ? 'done' : '')}" data-wstep="${s.n}" ${s.n === 4 && !d.createdResult ? 'disabled' : ''}>${s.label}</button>
               `).join('')}
             </div>
+            ${bodyHtml}
           </div>
-          ${bodyHtml}
         </div>
       `;
     }
@@ -788,36 +854,36 @@
     function renderSettings() {
       return `
         <div class="rm-pane">
-          <div class="rm-detail-hd">
+          <div class="rm-panel-card">
             <div class="rm-detail-row">
               <div class="rm-detail-title">设置与外观</div>
               <button type="button" class="rm-btn ghost sm" data-action="close_subview">返回</button>
             </div>
             <div class="rm-hint">路径配置保存在本机 <code>~/.role-manager/config.json</code>，不会写入插件源码仓库。</div>
-          </div>
-          <div class="rm-form">
-            <div class="rm-field">
-              <label class="rm-label">界面外观</label>
-              <div class="rm-skin-grid">
-                ${SKINS.map((s) => `
-                  <button type="button" class="rm-skin-card ${state.skin === s.id ? 'active' : ''}" data-skin-pick="${s.id}">${s.label}</button>
-                `).join('')}
+            <div class="rm-form">
+              <div class="rm-field">
+                <label class="rm-label">界面外观</label>
+                <div class="rm-skin-grid">
+                  ${SKINS.map((s) => `
+                    <button type="button" class="rm-skin-card ${state.skin === s.id ? 'active' : ''}" data-skin-pick="${s.id}">${s.label}</button>
+                  `).join('')}
+                </div>
               </div>
-            </div>
-            <div class="rm-field">
-              <label class="rm-label">角色根目录（agents_dir）*</label>
-              <input class="rm-input" data-cfg="agents_dir" placeholder="例如：~/workspace/06_Agents" value="${esc(state.config.agents_dir)}" />
-            </div>
-            <div class="rm-field">
-              <label class="rm-label">角色登记表路径（registry_file，可选）</label>
-              <input class="rm-input" data-cfg="registry_file" placeholder="例如：~/workspace/06_Agents/_机制/_agent.md" value="${esc(state.config.registry_file)}" />
-            </div>
-            <div class="rm-field">
-              <label class="rm-label">归档目录（archive_dir，可选）</label>
-              <input class="rm-input" data-cfg="archive_dir" placeholder="例如：~/workspace-archive/05_归档角色" value="${esc(state.config.archive_dir)}" />
-            </div>
-            <div class="rm-actions" style="justify-content:flex-end;">
-              <button type="button" class="rm-btn primary" data-action="save_config">保存配置并重新扫描</button>
+              <div class="rm-field">
+                <label class="rm-label">角色根目录（agents_dir）*</label>
+                <input class="rm-input" data-cfg="agents_dir" placeholder="例如：~/workspace/06_Agents" value="${esc(state.config.agents_dir)}" />
+              </div>
+              <div class="rm-field">
+                <label class="rm-label">角色登记表路径（registry_file，可选）</label>
+                <input class="rm-input" data-cfg="registry_file" placeholder="例如：~/workspace/06_Agents/_机制/_agent.md" value="${esc(state.config.registry_file)}" />
+              </div>
+              <div class="rm-field">
+                <label class="rm-label">归档目录（archive_dir，可选）</label>
+                <input class="rm-input" data-cfg="archive_dir" placeholder="例如：~/workspace-archive/05_归档角色" value="${esc(state.config.archive_dir)}" />
+              </div>
+              <div class="rm-actions" style="justify-content:flex-end;">
+                <button type="button" class="rm-btn primary" data-action="save_config">保存配置并重新扫描</button>
+              </div>
             </div>
           </div>
         </div>
@@ -844,14 +910,22 @@
 
       return `
         <div class="rm-pane" data-scroll-key="detail">
-          <div class="rm-detail-hd">
+          <div class="rm-hero-card">
             <div class="rm-detail-row">
-              <div style="display:flex;align-items:center;gap:9px;flex-wrap:wrap;">
-                ${renderAvatar(r, 30)}
-                <span class="rm-detail-title">${esc(r.name)}</span>
-                <span class="rm-pill ${r.kind === 'shell' ? 'blue' : ''}">${esc(r.kind_label)}</span>
-                ${r.version ? `<span class="rm-pill">v${esc(r.version)}</span>` : ''}
-                ${r.archived ? '<span class="rm-pill warn">已归档 · 只读</span>' : ''}
+              <div style="display:flex;align-items:center;gap:12px;min-width:0;flex:1;">
+                ${renderAvatar(r, 44)}
+                <div style="display:flex;flex-direction:column;gap:4px;min-width:0;">
+                  <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap;">
+                    <span class="rm-detail-title">${esc(r.name)}</span>
+                    <span class="rm-pill ${r.kind === 'shell' ? 'blue' : ''}">${esc(r.kind_label)}</span>
+                    ${r.version ? `<span class="rm-pill">v${esc(r.version)}</span>` : ''}
+                    ${r.archived ? '<span class="rm-pill warn">已归档 · 只读</span>' : ''}
+                  </div>
+                  <div class="rm-triggers">
+                    ${(r.triggers || []).map((t) => `<span class="rm-trig">${esc(t)}</span>`).join('')}
+                    ${r.repo_url ? `<span class="rm-trig">${esc(r.repo_url)}</span>` : ''}
+                  </div>
+                </div>
               </div>
               ${!r.archived ? `
                 <div class="rm-actions">
@@ -862,6 +936,8 @@
                       <div class="rm-menu">
                         <button type="button" class="rm-menu-item" data-action="wake_role"><span>开始对话</span><span class="rm-menu-sub">新窗口</span></button>
                         <button type="button" class="rm-menu-item" data-action="eval_role"><span>新窗试考（测边界）</span><span class="rm-menu-sub">2 题验收</span></button>
+                        <button type="button" class="rm-menu-item" data-action="toggle_avatar_gen"><span>重生成头像</span><span class="rm-menu-sub">日系动漫</span></button>
+                        <button type="button" class="rm-menu-item" data-action="open_rename"><span>重命名角色</span><span class="rm-menu-sub">自动全链联动</span></button>
                         <div class="rm-menu-sep"></div>
                         <button type="button" class="rm-menu-item danger" data-action="archive_role"><span>归档此角色</span></button>
                       </div>
@@ -870,15 +946,19 @@
                 </div>
               ` : ''}
             </div>
-            <div style="font-size:12.5px;color:var(--fg2);text-wrap:pretty;">${esc(r.summary || '暂无职责描述')}</div>
-            <div class="rm-triggers">
-              ${(r.triggers || []).map((t) => `<span class="rm-trig">${esc(t)}</span>`).join('')}
-              ${r.repo_url ? `<span class="rm-trig">${esc(r.repo_url)}</span>` : ''}
-            </div>
+            <div style="font-size:12.5px;color:var(--fg2);line-height:1.6;text-wrap:pretty;">${esc(r.summary || '暂无职责描述')}</div>
           </div>
 
           ${r.warnings && r.warnings.length ? `
             <div class="rm-alert">${r.warnings.map((w) => `• ${esc(w)}`).join('<br/>')}</div>
+          ` : ''}
+
+          ${state.showRenameInput ? `
+            <div class="rm-rename-box">
+              <input class="rm-input" style="flex:1;" data-rename-input="1" placeholder="输入新的角色名…" value="${esc(state.renameDraft)}" ${state.renaming ? 'disabled' : ''} />
+              <button type="button" class="rm-btn primary sm" data-action="submit_rename" ${state.renaming ? 'disabled' : ''}>${state.renaming ? '重命名中…' : '确认并联动'}</button>
+              <button type="button" class="rm-btn ghost sm" data-action="cancel_rename" ${state.renaming ? 'disabled' : ''}>取消</button>
+            </div>
           ` : ''}
 
           ${state.showWishInput ? `
@@ -892,12 +972,22 @@
             </div>
           ` : ''}
 
+          ${state.showAvatarInput ? `
+            <div class="rm-wish-box">
+              <input class="rm-input" style="flex:1;" data-avatar-prompt="1" placeholder="可选：输入调整要求（如去掉眼镜、换短发），留空则按角色默认设定重画…" value="${esc(state.avatarPrompt)}" ${state.avatarBusy ? 'disabled' : ''} />
+              <button type="button" class="rm-btn primary sm" data-action="submit_avatar_gen" ${state.avatarBusy ? 'disabled' : ''}>${state.avatarBusy ? '生成中…' : '立即生成'}</button>
+              <button type="button" class="rm-btn ghost sm" data-action="toggle_avatar_gen" ${state.avatarBusy ? 'disabled' : ''}>取消</button>
+            </div>
+          ` : ''}
+
           <div class="rm-doc-nav">
-            <div class="rm-doc-tabs">
-              ${modules.map((m) => {
-                const found = fileMap.get(m.path.toLowerCase());
-                const isActive = found && state.activeFile.toLowerCase() === found.path.toLowerCase();
-                if (found) {
+            <div class="rm-doc-track">
+              ${(() => {
+                const presentModules = modules.filter((m) => fileMap.has(m.path.toLowerCase()));
+                const missingModules = r.archived ? [] : modules.filter((m) => !fileMap.has(m.path.toLowerCase()));
+                const renderPresent = presentModules.map((m) => {
+                  const found = fileMap.get(m.path.toLowerCase());
+                  const isActive = found && state.activeFile.toLowerCase() === found.path.toLowerCase();
                   const tip = `${found.path} · ${m.desc}`;
                   const showWarnDot = m.key === 'memory' && r.memory_pct > 100;
                   return `
@@ -905,19 +995,24 @@
                       ${esc(m.label)}${showWarnDot ? '<span class="rm-mtab-dot"></span>' : ''}
                     </button>
                   `;
-                }
-                if (r.archived) return '';
-                const tip = `尚未创建 ${m.path}，点击立即新建并编辑（${m.desc}）`;
-                return `
-                  <button type="button" class="rm-mtab missing" data-init-module="${esc(m.key)}" data-tip="${esc(tip)}">
-                    + ${esc(m.label)}
-                  </button>
-                `;
-              }).join('')}
+                }).join('');
+                const renderMissing = missingModules.map((m) => {
+                  const tip = `尚未创建 ${m.path}，点击立即新建并编辑（${m.desc}）`;
+                  return `
+                    <button type="button" class="rm-mtab missing" data-init-module="${esc(m.key)}" data-tip="${esc(tip)}">
+                      + ${esc(m.label)}
+                    </button>
+                  `;
+                }).join('');
+                const sep = presentModules.length && missingModules.length
+                  ? '<span class="rm-mtab-sep" aria-hidden="true"></span>'
+                  : '';
+                return renderPresent + sep + renderMissing;
+              })()}
             </div>
             ${extraFiles.length ? `
               <div class="rm-menu-wrap" style="flex:none;">
-                <button type="button" class="rm-mtab ${activeIsExtra ? 'active' : ''}" data-toggle-menu="extra_files">
+                <button type="button" class="rm-btn sm ${activeIsExtra ? 'primary' : ''}" data-toggle-menu="extra_files">
                   ${activeIsExtra ? esc(activeChinese) : `其他 (${extraFiles.length})`} ▾
                 </button>
                 ${state.openMenu === 'extra_files' ? `
@@ -952,6 +1047,13 @@
                 ${state.fileDirty ? '<span class="rm-pill warn">未保存</span>' : ''}
               </div>
               <div class="rm-doc-bar-r">
+                ${state.activeFile ? `
+                  <button type="button" class="rm-btn sm rm-icon-btn" data-action="send_doc_to_session" data-tip="发送到对话并讨论" aria-label="发送到对话并讨论">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="M7 17L17 7"/><path d="M8 7h9v9"/>
+                    </svg>
+                  </button>
+                ` : ''}
                 ${!r.archived && state.activeFile ? (
                   state.editMode ? `
                     <button type="button" class="rm-btn ghost sm" data-action="toggle_edit">预览</button>
@@ -983,9 +1085,14 @@
       shell.innerHTML = `
         <div class="rm-hd" data-drag-handle="1">
           <div class="rm-hd-l">
-            <span class="rm-title">角色管理器</span>
-            <span class="rm-pill ok">${state.counts.active} 现役</span>
-            ${state.counts.warnings ? `<span class="rm-pill warn">${state.counts.warnings} 待关注</span>` : ''}
+            <span class="rm-brand-badge">角</span>
+            <div class="rm-hd-titles">
+              <span class="rm-title">角色管理器</span>
+              <span class="rm-subtitle">
+                <span class="rm-live-dot"></span>
+                <span>${state.counts.active} 个现役角色${state.counts.warnings ? ` · ${state.counts.warnings} 项待关注` : ' · 本机运行'}</span>
+              </span>
+            </div>
           </div>
           <div class="rm-hd-r">
             <div class="rm-menu-wrap">
@@ -995,6 +1102,7 @@
                   <button type="button" class="rm-menu-item" data-action="open_wizard"><span>手动创建角色</span><span class="rm-menu-sub">4 步向导</span></button>
                   <button type="button" class="rm-menu-item" data-action="start_interview"><span>通过对话创建角色</span><span class="rm-menu-sub">边聊边建</span></button>
                   <div class="rm-menu-sep"></div>
+                  <button type="button" class="rm-menu-item" data-action="sync_avatars"><span>补全缺失头像</span><span class="rm-menu-sub">批量生成</span></button>
                   <button type="button" class="rm-menu-item" data-action="refresh"><span>刷新角色列表</span></button>
                   <button type="button" class="rm-menu-item" data-action="open_settings"><span>设置与外观</span></button>
                 </div>
@@ -1051,6 +1159,11 @@
 
     // Event delegation
     shell.addEventListener('click', async (e) => {
+      if (Date.now() < state.suppressClickUntil) {
+        e.preventDefault();
+        e.stopPropagation();
+        return;
+      }
       const menuBtn = e.target.closest('[data-toggle-menu]');
       if (menuBtn) {
         e.stopPropagation();
@@ -1143,6 +1256,24 @@
       } else if (action === 'toggle_edit') {
         state.editMode = !state.editMode;
         render();
+      } else if (action === 'send_doc_to_session' && state.detail?.role && state.activeFile) {
+        const r = state.detail.role;
+        const docLabel = fileChineseLabel(state.activeFile);
+        const fullPath = r.real_path ? `${r.real_path}/${state.activeFile}` : state.activeFile;
+        const prompt = `请先阅读角色「${r.name}」的「${docLabel}」文档（\`${state.activeFile}\`，路径：\`${fullPath}\`）。\n接下来我想针对这份文档和你讨论以下方面：\n- `;
+        let inserted = false;
+        if (typeof onSendToSession === 'function') {
+          try { inserted = Boolean(onSendToSession(prompt)); } catch {}
+        }
+        if (inserted) {
+          toast('已填入当前对话输入框');
+        } else if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(prompt)
+            .then(() => toast('已复制讨论提示词，可粘贴到当前对话'))
+            .catch(() => toast('未检测到当前对话输入框'));
+        } else {
+          toast('未检测到当前对话输入框');
+        }
       } else if (action === 'save_file') {
         await saveCurrentFile();
       } else if (action === 'toggle_wish') {
@@ -1150,6 +1281,66 @@
         render();
       } else if (action === 'submit_wish') {
         await submitWish();
+      } else if (action === 'toggle_avatar_gen') {
+        state.showAvatarInput = !state.showAvatarInput;
+        if (!state.showAvatarInput) state.avatarPrompt = '';
+        render();
+      } else if (action === 'submit_avatar_gen' && state.detail?.role && !state.avatarBusy) {
+        const r = state.detail.role;
+        state.avatarBusy = true;
+        render();
+        toast(`正在为「${r.name}」生成头像…`);
+        const res = await rpc('role_avatar_gen', { id: r.id, prompt: state.avatarPrompt.trim() });
+        state.avatarBusy = false;
+        if (res?.ok) {
+          state.showAvatarInput = false;
+          state.avatarPrompt = '';
+          toast(`已更新「${r.name}」头像（${res.kb || ''} KB）`);
+          await loadRoles(true);
+        } else {
+          toast(res?.error || '生成头像失败');
+          render();
+        }
+      } else if (action === 'gen_created_avatar' && state.draft.createdResult && !state.avatarBusy) {
+        const id = state.draft.createdResult.id;
+        state.avatarBusy = true;
+        render();
+        toast(`正在为新角色「${id}」生成头像…`);
+        const res = await rpc('role_avatar_gen', { id, prompt: '' });
+        state.avatarBusy = false;
+        if (res?.ok) {
+          toast(`已为「${id}」生成头像`);
+          await loadRoles(true);
+        } else {
+          toast(res?.error || '生成头像失败');
+        }
+        render();
+      } else if (action === 'sync_avatars') {
+        const res = await rpc('avatars_sync', { force: false });
+        if (res?.ok) {
+          if (res.already_running) {
+            toast('后台正在批量生成头像，稍后刷新查看');
+          } else if (res.started) {
+            toast(`已启动后台补全，共 ${res.total} 个缺失头像`);
+          } else {
+            toast(res.message || '所有现役角色都已有头像');
+          }
+        } else {
+          toast(res?.error || '启动补全头像失败');
+        }
+      } else if (action === 'open_rename' && state.detail?.role) {
+        state.openMenu = '';
+        state.showRenameInput = true;
+        state.renameDraft = state.detail.role.name || '';
+        render();
+        const inp = shell.querySelector('[data-rename-input]');
+        if (inp) { inp.focus(); inp.select(); }
+      } else if (action === 'cancel_rename') {
+        state.showRenameInput = false;
+        state.renameDraft = '';
+        render();
+      } else if (action === 'submit_rename') {
+        await submitRename();
       } else if (action === 'wake_role' && state.detail?.role) {
         const r = state.detail.role;
         const trig = r.triggers?.[0] || `@@${r.name}`;
@@ -1199,6 +1390,10 @@
         }
       } else if (el.hasAttribute('data-wish-input')) {
         state.wishText = el.value;
+      } else if (el.hasAttribute('data-avatar-prompt')) {
+        state.avatarPrompt = el.value;
+      } else if (el.hasAttribute('data-rename-input')) {
+        state.renameDraft = el.value;
       } else if (el.hasAttribute('data-wfield')) {
         const k = el.getAttribute('data-wfield');
         state.draft[k] = el.value;
@@ -1239,8 +1434,111 @@
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's' && state.view === 'detail' && state.fileDirty) {
         e.preventDefault();
         saveCurrentFile();
+        return;
+      }
+      if (e.target && e.target.hasAttribute && e.target.hasAttribute('data-rename-input')) {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          submitRename();
+        } else if (e.key === 'Escape') {
+          e.preventDefault();
+          state.showRenameInput = false;
+          render();
+        }
       }
     });
+
+    // 左侧角色列表长按拖拽排序（220ms 长按触发，不影响正常点击与滚屏）
+    let dragCtx = null;
+    function clearDragVisuals() {
+      const listEl = shell.querySelector('.rm-list');
+      if (listEl) listEl.classList.remove('reordering');
+      shell.querySelectorAll('.rm-card.dragging, .rm-card.drop-before, .rm-card.drop-after').forEach((el) => {
+        el.classList.remove('dragging', 'drop-before', 'drop-after');
+      });
+    }
+    shell.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0) return;
+      const card = e.target.closest('.rm-card[data-role]');
+      if (!card) return;
+      const roleId = card.getAttribute('data-role');
+      const startX = e.clientX;
+      const startY = e.clientY;
+      const timer = setTimeout(() => {
+        if (!dragCtx || dragCtx.roleId !== roleId) return;
+        dragCtx.active = true;
+        const listEl = shell.querySelector('.rm-list');
+        if (listEl) listEl.classList.add('reordering');
+        card.classList.add('dragging');
+      }, 220);
+      dragCtx = { roleId, card, startX, startY, timer, active: false, targetId: '', placeAfter: false };
+    });
+    window.addEventListener('pointermove', (e) => {
+      if (!dragCtx) return;
+      if (!dragCtx.active) {
+        if (Math.hypot(e.clientX - dragCtx.startX, e.clientY - dragCtx.startY) > 6) {
+          clearTimeout(dragCtx.timer);
+          dragCtx = null;
+        }
+        return;
+      }
+      const cards = Array.from(shell.querySelectorAll('.rm-card[data-role]'));
+      cards.forEach((c) => c.classList.remove('drop-before', 'drop-after'));
+      let hit = null;
+      for (const c of cards) {
+        const rect = c.getBoundingClientRect();
+        if (e.clientY >= rect.top && e.clientY <= rect.bottom) {
+          hit = { el: c, after: e.clientY > rect.top + rect.height / 2 };
+          break;
+        }
+      }
+      if (!hit && cards.length) {
+        const firstRect = cards[0].getBoundingClientRect();
+        const lastRect = cards[cards.length - 1].getBoundingClientRect();
+        if (e.clientY < firstRect.top) hit = { el: cards[0], after: false };
+        else if (e.clientY > lastRect.bottom) hit = { el: cards[cards.length - 1], after: true };
+      }
+      if (hit) {
+        const tid = hit.el.getAttribute('data-role');
+        if (tid && tid !== dragCtx.roleId) {
+          hit.el.classList.add(hit.after ? 'drop-after' : 'drop-before');
+          dragCtx.targetId = tid;
+          dragCtx.placeAfter = hit.after;
+        } else {
+          dragCtx.targetId = '';
+        }
+      }
+    });
+    const finishDrag = () => {
+      if (!dragCtx) return;
+      clearTimeout(dragCtx.timer);
+      const ctx = dragCtx;
+      dragCtx = null;
+      if (!ctx.active) return;
+      state.suppressClickUntil = Date.now() + 260;
+      clearDragVisuals();
+      if (ctx.targetId && ctx.targetId !== ctx.roleId) {
+        const allIds = filteredList().map((r) => r.id);
+        const merged = allIds.slice();
+        state.roleOrder.forEach((id) => {
+          if (!merged.includes(id)) merged.push(id);
+        });
+        const fromIdx = merged.indexOf(ctx.roleId);
+        if (fromIdx !== -1) {
+          merged.splice(fromIdx, 1);
+          let toIdx = merged.indexOf(ctx.targetId);
+          if (toIdx !== -1) {
+            if (ctx.placeAfter) toIdx += 1;
+            merged.splice(toIdx, 0, ctx.roleId);
+            state.roleOrder = merged;
+            saveRoleOrder(merged);
+            render();
+          }
+        }
+      }
+    };
+    window.addEventListener('pointerup', finishDrag);
+    window.addEventListener('pointercancel', finishDrag);
 
     // Global clamped tooltip positioning (never clipped by pane boundaries)
     function hideTip() {
