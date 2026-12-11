@@ -1,4 +1,4 @@
-/* 角色管理器（Role Manager）—— 1205 素白晨雾浮卡体系
+/* 角色管理（Role Manager）—— 1205 素白晨雾浮卡体系
    视觉基因：温润雾白画布 + 纯白大圆角浮卡 + 柔和漫反射阴影 + 全圆角浅灰槽分段胶囊 + 克制留白 */
 
 :host, .rm-root {
@@ -316,7 +316,7 @@
   border-radius: 14px; background: var(--surface); border: 1px solid var(--line);
   box-shadow: var(--shadow-sm);
 }
-.rm-icon-btn { width: 28px; height: 28px; padding: 0; border-radius: 50%; }
+.rm-btn.rm-icon-btn { width: 28px; height: 28px; padding: 0; border-radius: 50%; flex: none; }
 .rm-mtab-sep { width: 1px; height: 14px; background: var(--border); margin: 0 3px; flex: none; }
 .rm-card.dragging-role { opacity: .45; }
 .rm-card.drop-before { box-shadow: 0 -2px 0 0 var(--blue), var(--shadow-sm); }

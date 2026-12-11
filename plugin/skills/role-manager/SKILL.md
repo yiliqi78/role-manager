@@ -3,9 +3,9 @@ name: role-manager
 description: 管理本机 Harness 中的全部角色，并内置通用角色生成器 v2（4 步访谈、双形态装配、记忆限容与意见本进化规则）。触发场景：查看全部角色、检查角色健康状态、新建角色、改造角色、把 GitHub 仓库封装为轻外壳角色、给角色意见本记反馈。
 ---
 
-# 角色管理器（Role Manager）
+# 角色管理（Role Manager）
 
-通过本机命令 `role-manager` 与左侧栏「角色管理器」浮窗，统一查看、编辑、归档与新建 Harness 角色。
+通过本机命令 `role-manager` 与左侧栏「角色管理」浮窗，统一查看、编辑、归档与新建 Harness 角色。
 
 ## 常用命令
 
@@ -22,6 +22,11 @@ role-manager wish <角色名> "反馈内容"
 # 查看服务状态 / 打开独立网页端
 role-manager status
 role-manager open-ui
+
+# 批量补全缺失头像 / 单张重生成（支持附带微调提示词）
+role-manager avatar status
+role-manager avatar sync
+role-manager avatar gen <角色名> [--prompt "去掉眼镜，换短发"] [--force]
 ```
 
 ## 内置角色生成器 v2 核心规范

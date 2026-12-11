@@ -15,6 +15,7 @@ from pathlib import Path
 CORE_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(CORE_DIR))
 
+import avatar_gen
 import role_api
 import role_store
 
@@ -158,8 +159,47 @@ def cmd_open_ui(_args: argparse.Namespace) -> None:
     webbrowser.open(url)
 
 
+def cmd_avatar(args: argparse.Namespace) -> None:
+    act = args.avatar_cmd
+    if act == "status":
+        st = avatar_gen.get_job_status()["status"]
+        print(f"头像目录：{avatar_gen.avatars_dir()}")
+        print(f"配置文件：{avatar_gen.avatar_config_path()}")
+        print(f"缺失头像：{st['missing_count']} 个" + (f"（{'、'.join(st['missing'])}）" if st["missing"] else ""))
+        return
+
+    if act == "gen":
+        res = avatar_gen.generate_role_avatar(
+            args.name,
+            extra_prompt=args.prompt or "",
+            force=True if (args.force or args.prompt) else False,
+        )
+        if not res.get("ok"):
+            print(res.get("error"), file=sys.stderr)
+            sys.exit(1)
+        if res.get("skipped"):
+            print(f"已存在头像，跳过：{res['name']}（加 --force 可强制重生成）")
+        else:
+            print(f"已生成：{res['name']} -> {res['path']} ({res['width']}x{res['height']}, {res['kb']} KB)")
+        return
+
+    if act in ("sync", "batch"):
+        only_missing = (act == "sync") or (not args.force)
+        def _log(st: dict) -> None:
+            if st.get("current"):
+                print(f"[{st['done'] + 1}/{st['total']}] 正在生成：{st['current']} ...", flush=True)
+        res = avatar_gen.batch_generate_avatars(only_missing=only_missing, on_progress=_log)
+        for item in res["results"]:
+            if item.get("ok"):
+                print(f"  ✓ {item['name']} -> {item['kb']} KB ({item['width']}x{item['height']})")
+            else:
+                print(f"  ✗ {item['name']}：{item.get('error')}", file=sys.stderr)
+        print(f"完成：成功 {len(res['status']['succeeded'])} / 总计 {res['total']}，失败 {len(res['status']['failed'])}")
+        return
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(prog="role-manager", description="角色管理器 CLI")
+    parser = argparse.ArgumentParser(prog="role-manager", description="角色管理 CLI")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p_init = sub.add_parser("init-config", help="初始化或更新配置")
@@ -198,6 +238,25 @@ def main() -> None:
 
     p_ui = sub.add_parser("open-ui", help="在浏览器中打开独立网页端")
     p_ui.set_defaults(func=cmd_open_ui)
+
+    p_av = sub.add_parser("avatar", help="批量或单张生成角色头像")
+    av_sub = p_av.add_subparsers(dest="avatar_cmd", required=True)
+
+    p_av_st = av_sub.add_parser("status", help="查看头像目录与缺失清单")
+    p_av_st.set_defaults(func=cmd_avatar)
+
+    p_av_gen = av_sub.add_parser("gen", help="生成或重生成单个角色头像")
+    p_av_gen.add_argument("name", help="角色名")
+    p_av_gen.add_argument("--prompt", default="", help="可选微调提示词，如：去掉眼镜、换短发")
+    p_av_gen.add_argument("--force", action="store_true", help="即使已有头像也强制重生成")
+    p_av_gen.set_defaults(func=cmd_avatar)
+
+    p_av_sync = av_sub.add_parser("sync", help="仅为缺少头像的现役角色补生成")
+    p_av_sync.set_defaults(func=cmd_avatar)
+
+    p_av_batch = av_sub.add_parser("batch", help="批量生成全部现役角色头像")
+    p_av_batch.add_argument("--force", action="store_true", help="覆盖重画所有现役角色头像")
+    p_av_batch.set_defaults(func=cmd_avatar)
 
     args = parser.parse_args()
     args.func(args)

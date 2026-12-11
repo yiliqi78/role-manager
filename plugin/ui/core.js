@@ -1087,7 +1087,7 @@
           <div class="rm-hd-l">
             <span class="rm-brand-badge">角</span>
             <div class="rm-hd-titles">
-              <span class="rm-title">角色管理器</span>
+              <span class="rm-title">角色管理</span>
               <span class="rm-subtitle">
                 <span class="rm-live-dot"></span>
                 <span>${state.counts.active} 个现役角色${state.counts.warnings ? ` · ${state.counts.warnings} 项待关注` : ' · 本机运行'}</span>

@@ -41,10 +41,18 @@
         return api('POST', '/api/roles', payload);
       case 'role_archive':
         return api('POST', `/api/roles/${encodeURIComponent(payload.id || '')}/archive`, {});
+      case 'role_rename':
+        return api('POST', `/api/roles/${encodeURIComponent(payload.id || '')}/rename`, { new_name: payload.new_name || '' });
+      case 'role_avatar_gen':
+        return api('POST', `/api/roles/${encodeURIComponent(payload.id || '')}/avatar`, { prompt: payload.prompt || '' });
+      case 'avatars_sync':
+        return api('POST', '/api/avatars/sync', { force: Boolean(payload.force) });
+      case 'avatars_status':
+        return api('GET', '/api/avatars/status');
       case 'templates_list':
         return api('GET', '/api/templates');
       case 'start_conversation':
-        return { ok: false, error: '一键打开新对话请在 Antigravity 左侧栏「角色管理器」中使用' };
+        return { ok: false, error: '一键打开新对话请在 Antigravity 左侧栏「角色管理」中使用' };
       default:
         return { ok: false, error: `未知操作：${action}` };
     }

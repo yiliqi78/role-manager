@@ -1,5 +1,5 @@
 #!/bin/bash
-# 安装 Role Manager（角色管理器）：初始化配置、安装 role-manager 命令、软链 Antigravity 插件。
+# 安装 Role Manager（角色管理）：初始化配置、安装 role-manager 命令、软链 Antigravity 插件。
 # 不覆盖已有配置，可重复运行。
 set -euo pipefail
 REPO="$(cd "$(dirname "$0")" && pwd)"
@@ -25,7 +25,7 @@ if [ -d "$HOME/.gemini" ]; then
     echo "插件目录 $PLUGINS/role-manager 已存在且不是软链，已跳过"
   else
     ln -sfn "$REPO/plugin" "$PLUGINS/role-manager"
-    echo "Antigravity 插件已挂到 $PLUGINS/role-manager，重启 Antigravity 后左侧栏出现「角色管理器」"
+    echo "Antigravity 插件已挂到 $PLUGINS/role-manager，重启 Antigravity 后左侧栏出现「角色管理」"
   fi
 fi
 

@@ -1,4 +1,4 @@
-/* Role Manager — Antigravity Host Client (Left-sidebar "角色管理器" + Shadow DOM Popover) */
+/* Role Manager — Antigravity Host Client (Left-sidebar "角色管理" + Shadow DOM Popover) */
 (function () {
   'use strict';
 
@@ -19,7 +19,7 @@
   const NAV_STYLE_ID = 'role-manager-nav-style';
   const NAV_TEST_ID = 'sidebar-nav-item-role-manager';
   const HOST_ID = 'role-manager-popover-host';
-  const NAV_ICON = '<svg class="rm-nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 19.5c0-3.6 2.9-6.5 6.5-6.5s6.5 2.9 6.5 6.5"/><circle cx="17.5" cy="9.5" r="2.2"/><path d="M17.5 14v5M15 16.5h5"/></svg>';
+  const NAV_ICON = '<svg class="rm-nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="8" r="4"/><path d="M4.5 20a7.5 7.5 0 0 1 15 0"/></svg>';
 
   let disposed = false;
   let reqSeq = 1;
@@ -39,10 +39,11 @@
         return;
       }
       const id = `rm_${reqSeq++}_${Date.now().toString(36)}`;
+      const timeoutMs = action === 'role_avatar_gen' ? 150000 : 35000;
       const timer = setTimeout(() => {
         pendingRpc.delete(id);
         resolve({ ok: false, error: '请求超时' });
-      }, 35000);
+      }, timeoutMs);
       pendingRpc.set(id, { resolve, timer });
       try {
         fn(JSON.stringify({ id, action, payload }));
@@ -96,6 +97,51 @@
     } catch {}
   }
 
+  function sendToCurrentSession(promptText) {
+    if (!promptText) return false;
+    const candidates = Array.from(
+      document.querySelectorAll('[contenteditable="true"], textarea')
+    ).filter((el) => {
+      if (host && host.contains(el)) return false;
+      const rect = el.getBoundingClientRect();
+      if (rect.width < 120 || rect.height < 20) return false;
+      const style = window.getComputedStyle(el);
+      if (style.display === 'none' || style.visibility === 'hidden') return false;
+      return true;
+    });
+    if (!candidates.length) return false;
+    // 优先选择最靠下方的可见对话输入框
+    candidates.sort((a, b) => b.getBoundingClientRect().bottom - a.getBoundingClientRect().bottom);
+    const input = candidates[0];
+    if (ui) ui.close();
+    setTimeout(() => {
+      try {
+        input.focus();
+        if (input.tagName === 'TEXTAREA' || input.tagName === 'INPUT') {
+          const proto = input.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+          const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+          const nextVal = (input.value ? `${input.value}\n` : '') + promptText;
+          if (setter) setter.call(input, nextVal);
+          else input.value = nextVal;
+          input.dispatchEvent(new Event('input', { bubbles: true }));
+          input.selectionStart = input.selectionEnd = input.value.length;
+        } else {
+          const sel = window.getSelection();
+          const range = document.createRange();
+          range.selectNodeContents(input);
+          range.collapse(false);
+          if (sel) {
+            sel.removeAllRanges();
+            sel.addRange(range);
+          }
+          const prefix = input.textContent && input.textContent.trim() ? '\n' : '';
+          document.execCommand('insertText', false, prefix + promptText);
+        }
+      } catch {}
+    }, 30);
+    return true;
+  }
+
   function ensureUI() {
     if (ui && host && document.body.contains(host)) return;
     const old = document.getElementById(HOST_ID);
@@ -115,6 +161,7 @@
       standalone: false,
       getAnchorRect: () => (navBtn ? navBtn.getBoundingClientRect() : null),
       onNavigate: navigateConversation,
+      onSendToSession: sendToCurrentSession,
       onOpenChange: (isOpen) => {
         if (navBtn) navBtn.setAttribute('data-active', isOpen ? 'true' : 'false');
       },
@@ -132,16 +179,24 @@
     const navContainer = customizations?.parentElement || document.querySelector('[data-testid="sidebar-navigation-items"]');
     if (!navContainer) return;
 
+    const pulseNav = navContainer.querySelector('[data-testid="sidebar-nav-item-antigravity-pulse"]');
+    const anchor = pulseNav || customizations;
+
     const existing = document.querySelector(`[data-testid="${NAV_TEST_ID}"]`);
-    if (existing && navContainer.contains(existing) && existing === navBtn) return;
+    if (existing && navContainer.contains(existing) && existing === navBtn) {
+      if (anchor && anchor.parentElement === navContainer && anchor.nextElementSibling !== existing) {
+        anchor.insertAdjacentElement('afterend', existing);
+      }
+      return;
+    }
     if (existing) existing.remove();
 
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = 'rm-nav-item';
     btn.setAttribute('data-testid', NAV_TEST_ID);
-    btn.setAttribute('aria-label', '角色管理器');
-    btn.innerHTML = `${NAV_ICON}<span class="rm-nav-label">角色管理器</span>`;
+    btn.setAttribute('aria-label', '角色管理');
+    btn.innerHTML = `${NAV_ICON}<span class="rm-nav-label">角色管理</span>`;
     btn.addEventListener('click', (e) => {
       e.preventDefault();
       e.stopPropagation();
@@ -152,9 +207,6 @@
       }
     });
 
-    const hubNav = navContainer.querySelector('[data-testid="sidebar-nav-item-daily-session-hub"]');
-    const inboxNav = navContainer.querySelector('[data-testid="sidebar-nav-item-tiny-inbox"]');
-    const anchor = hubNav || inboxNav || customizations;
     if (anchor && anchor.parentElement === navContainer) anchor.insertAdjacentElement('afterend', btn);
     else navContainer.appendChild(btn);
 

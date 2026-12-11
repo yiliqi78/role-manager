@@ -938,7 +938,7 @@ def create_role(payload: dict[str, Any]) -> dict[str, Any]:
             "maintainer": maintainer,
             "created_at": today,
             "updated_at": today,
-            "history": [{"version": "1.0.0", "date": today, "note": "由角色管理器按 Role Designer v2 规范初始化"}],
+            "history": [{"version": "1.0.0", "date": today, "note": "由角色管理按 Role Designer v2 规范初始化"}],
         }
         (role_dir / "version.json").write_text(
             json.dumps(version_data, ensure_ascii=False, indent=2) + "\n",
@@ -1038,3 +1038,89 @@ def archive_role(role_id: str) -> dict[str, Any]:
         return {"ok": False, "error": f"归档目录已存在同名文件夹：{dst.name}"}
     shutil.move(str(src), str(dst))
     return {"ok": True, "id": role_id, "archived_path": str(dst)}
+
+
+def rename_role(role_id: str, new_name: str) -> dict[str, Any]:
+    """Rename a role directory/symlink and return full relink context for the dispatch layer."""
+    cfg = load_config()
+    clean_new = str(new_name or "").strip()
+    if not clean_new:
+        return {"ok": False, "error": "新角色名不能为空"}
+    if any(ch in clean_new for ch in ("/", "\\", "\0")) or clean_new in (".", ".."):
+        return {"ok": False, "error": "角色名不能包含路径分隔符或非法字符"}
+
+    role, _real_dir = _find_role_entry(role_id)
+    if not role:
+        return {"ok": False, "error": f"未找到角色：{role_id}"}
+    if role.get("archived"):
+        return {"ok": False, "error": "已归档角色不支持重命名"}
+
+    old_name = str(role["name"])
+    if clean_new == old_name:
+        return {"ok": False, "error": "新名称与当前名称相同"}
+
+    src = Path(role["path"])
+    dst = src.parent / clean_new
+    is_case_only = clean_new.lower() == old_name.lower()
+    if not is_case_only and (dst.exists() or dst.is_symlink()):
+        return {"ok": False, "error": f"目标名称已存在：{clean_new}"}
+
+    try:
+        if is_case_only:
+            tmp = src.parent / f".{old_name}.__renaming_{os.getpid()}"
+            src.rename(tmp)
+            tmp.rename(dst)
+        else:
+            src.rename(dst)
+    except OSError as exc:
+        return {"ok": False, "error": f"重命名失败：{exc}"}
+
+    # Sync custom avatar filename in ~/.role-manager/avatars/ if present
+    avatars_dir = data_dir() / "avatars"
+    if avatars_dir.is_dir():
+        for ext in (".png", ".webp", ".jpg", ".jpeg"):
+            old_av = avatars_dir / f"{old_name}{ext}"
+            new_av = avatars_dir / f"{clean_new}{ext}"
+            if old_av.exists():
+                try:
+                    if is_case_only:
+                        tmp_av = avatars_dir / f".{old_name}.__av_{os.getpid()}{ext}"
+                        old_av.rename(tmp_av)
+                        tmp_av.rename(new_av)
+                    elif not new_av.exists():
+                        old_av.rename(new_av)
+                except OSError:
+                    pass
+
+    ws_root = str(_expand(cfg.get("workspace_root", "")) or "")
+    registry_file = str(_expand(cfg.get("registry_file", "")) or "")
+    real_path = str(dst.resolve()) if dst.exists() else str(dst)
+
+    relink_prompt = (
+        f"角色管理刚刚完成了一次角色重命名，请作为角色调度机制层，全量排查并重新链接本次重命名带来的所有影响：\n\n"
+        f"- 原角色名：`{old_name}`\n"
+        f"- 新角色名：`{clean_new}`\n"
+        f"- 原路径：`{src}`\n"
+        f"- 新路径：`{dst}`\n"
+        f"- 是否软链：{'是（指向 ' + real_path + '）' if dst.is_symlink() else '否（原生目录）'}\n"
+        f"- 工作间根目录：`{ws_root or '（未配置）'}`\n"
+        f"- 角色总索引文件：`{registry_file or '（未配置）'}`\n\n"
+        f"请按以下清单逐项核查并完成重新链接：\n"
+        f"1. **角色内部配置**：检查新目录下 `identity.md`、`SOUL.md`、`SKILL.md`、`CONFIG.md` 等文件中的角色自称、触发词（如 `@@{old_name}`）与内部相对/绝对路径引用。\n"
+        f"2. **全局角色索引与主入口**：更新 `{registry_file or '角色总索引'}` 以及工作间顶层 `AGENTS.md` / `CLAUDE.md` / `SOUL.md` 中关于 `{old_name}` 的登记、路径与调度说明。\n"
+        f"3. **技能、符号链接与脚本**：检查 `~/.agents/skills/`、`~/.gemini/config/`、自动化脚本、定时任务（launchd/cron）及飞书群路由里是否引用了 `{old_name}` 或原路径 `{src}`。\n"
+        f"4. **跨角色与项目引用**：全工作间搜索 `{old_name}` 的引用，修正所有失效路径与角色名指向。\n\n"
+        f"请先给出扫描到的受影响清单，再逐项修复并验证没有遗留断链。"
+    )
+
+    return {
+        "ok": True,
+        "old_id": role_id,
+        "old_name": old_name,
+        "new_id": clean_new,
+        "new_name": clean_new,
+        "old_path": str(src),
+        "new_path": str(dst),
+        "real_path": real_path,
+        "relink_prompt": relink_prompt,
+    }

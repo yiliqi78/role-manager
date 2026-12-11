@@ -1,6 +1,6 @@
 {
   "name": "role-manager",
-  "displayName": "角色管理器",
+  "displayName": "角色管理",
   "version": "0.1.0",
   "description": "本机运行的 Harness 角色管理与角色生成器插件：左侧栏一键打开，统一管理全部现役与归档角色、检查记忆容量与意见本、支持 4 步向导创建原生或仓库轻外壳角色并一键开空白新窗验货。",
   "author": {

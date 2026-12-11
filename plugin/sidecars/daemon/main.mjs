@@ -1,5 +1,5 @@
 // Role Manager Sidecar daemon:
-// 1. Mounts left-sidebar "角色管理器" entry + Shadow DOM popover via CDP
+// 1. Mounts left-sidebar "角色管理" entry + Shadow DOM popover via CDP
 // 2. Bridges role inventory, file editing, wish log, and Role Designer v2 creation to ~/.role-manager HTTP API
 // 3. Connects to Antigravity ConversationService to launch role sessions, blank-window evals, and guided interviews
 import { execFile } from 'node:child_process';
@@ -26,7 +26,7 @@ function readApiInfo() {
   return null;
 }
 
-async function callCore(method, reqPath, query = null, body = null) {
+async function callCore(method, reqPath, query = null, body = null, timeoutMs = 30000) {
   const info = readApiInfo();
   if (!info) {
     return { ok: false, offline: true, error: '后台服务未启动，请先运行 role-manager install-launchd' };
@@ -47,7 +47,7 @@ async function callCore(method, reqPath, query = null, body = null) {
         ...(method !== 'GET' ? { 'Content-Type': 'application/json' } : {}),
       },
       body: method !== 'GET' && body !== null ? JSON.stringify(body) : undefined,
-      signal: AbortSignal.timeout(30000),
+      signal: AbortSignal.timeout(timeoutMs),
     });
     return await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
   } catch (err) {
@@ -83,7 +83,7 @@ async function callConversationService(methodName, payload = {}) {
 async function createAntigravityConversation({ title, prompt }) {
   const projectId = process.env.ANTIGRAVITY_PROJECT_ID || '';
   const reqBody = {
-    title: String(title || '来自角色管理器的新会话').slice(0, 40),
+    title: String(title || '来自角色管理的新会话').slice(0, 40),
     model: 'flash',
     tags: ['role-manager'],
     prompt: [{ text: String(prompt || '') }],
@@ -180,6 +180,25 @@ async function handleRpc(action, payload = {}) {
       return callCore('POST', '/api/roles', null, payload);
     case 'role_archive':
       return callCore('POST', `/api/roles/${encodeURIComponent(String(payload.id || ''))}/archive`, null, {});
+    case 'role_avatar_gen':
+      return callCore(
+        'POST',
+        `/api/roles/${encodeURIComponent(String(payload.id || ''))}/avatar`,
+        null,
+        { prompt: payload.prompt || '' },
+        150000,
+      );
+    case 'avatars_sync':
+      return callCore('POST', '/api/avatars/sync', null, { force: Boolean(payload.force) });
+    case 'avatars_status':
+      return callCore('GET', '/api/avatars/status');
+    case 'role_rename':
+      return callCore(
+        'POST',
+        `/api/roles/${encodeURIComponent(String(payload.id || ''))}/rename`,
+        null,
+        { new_name: payload.new_name || '' },
+      );
     case 'templates_list':
       return callCore('GET', '/api/templates');
     case 'start_conversation':

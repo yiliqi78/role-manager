@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
+import avatar_gen
 import role_store
 
 UI_DIR = role_store.REPO_ROOT / "plugin" / "ui"
@@ -185,6 +186,10 @@ class RoleHandler(BaseHTTPRequestHandler):
             self._send_json(200, role_store.list_roles())
             return
 
+        if path == "/api/avatars/status":
+            self._send_json(200, avatar_gen.get_job_status())
+            return
+
         if path.startswith("/api/roles/"):
             rest = path[len("/api/roles/"):]
             parts = [unquote(p) for p in rest.split("/") if p]
@@ -223,6 +228,18 @@ class RoleHandler(BaseHTTPRequestHandler):
             self._send_json(200 if res.get("ok") else 400, res)
             return
 
+        if path == "/api/avatars/sync":
+            only_missing = not bool(body.get("force"))
+            res = avatar_gen.start_sync_job_async(
+                only_missing=only_missing,
+                on_progress=lambda st: (
+                    EVENTS.broadcast({"type": "avatar_progress", "status": st}),
+                    _notify_counts(),
+                ),
+            )
+            self._send_json(200 if res.get("ok") else 400, res)
+            return
+
         if path.startswith("/api/roles/"):
             rest = path[len("/api/roles/"):]
             parts = [unquote(p) for p in rest.split("/") if p]
@@ -244,6 +261,25 @@ class RoleHandler(BaseHTTPRequestHandler):
                 return
             if len(parts) == 2 and parts[1] == "archive":
                 res = role_store.archive_role(parts[0])
+                if res.get("ok"):
+                    _notify_counts()
+                self._send_json(200 if res.get("ok") else 400, res)
+                return
+            if len(parts) == 2 and parts[1] == "avatar":
+                try:
+                    res = avatar_gen.generate_role_avatar(
+                        parts[0],
+                        extra_prompt=str(body.get("prompt") or ""),
+                        force=True,
+                    )
+                except Exception as exc:
+                    res = {"ok": False, "error": str(exc)}
+                if res.get("ok"):
+                    _notify_counts()
+                self._send_json(200 if res.get("ok") else 400, res)
+                return
+            if len(parts) == 2 and parts[1] == "rename":
+                res = role_store.rename_role(parts[0], str(body.get("new_name") or ""))
                 if res.get("ok"):
                     _notify_counts()
                 self._send_json(200 if res.get("ok") else 400, res)
