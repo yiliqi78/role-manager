@@ -226,6 +226,12 @@ class RoleHandler(BaseHTTPRequestHandler):
         if path.startswith("/api/roles/"):
             rest = path[len("/api/roles/"):]
             parts = [unquote(p) for p in rest.split("/") if p]
+            if len(parts) == 2 and parts[1] == "init-module":
+                res = role_store.init_role_module(parts[0], str(body.get("module") or ""))
+                if res.get("ok"):
+                    _notify_counts()
+                self._send_json(200 if res.get("ok") else 400, res)
+                return
             if len(parts) == 2 and parts[1] == "wish":
                 res = role_store.append_wish(
                     parts[0],

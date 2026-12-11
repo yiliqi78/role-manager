@@ -546,6 +546,69 @@ def write_role_file(role_id: str, rel_path: str, content: str) -> dict[str, Any]
     }
 
 
+MODULE_DEFAULTS: dict[str, tuple[str, str]] = {
+    "identity": ("identity.md", "identity"),
+    "soul": ("SOUL.md", "soul"),
+    "memory": ("MEMORY.md", "memory"),
+    "wish": ("WISH.md", "wish"),
+    "user_profile": ("user-profile.md", ""),
+    "capabilities": ("capabilities.md", ""),
+    "slots": ("slots/_清单.md", "slots_index"),
+    "runtime": ("runtime/README.md", "runtime"),
+    "eval": ("eval/README.md", "eval"),
+    "repo_plug": ("repo-plug.json", ""),
+    "coupling": ("harness-coupling.md", ""),
+}
+
+
+def init_role_module(role_id: str, module_key: str) -> dict[str, Any]:
+    """Create a missing standard module file from template so the user can edit it immediately."""
+    role, real_dir = _find_role_entry(role_id)
+    if not role or not real_dir:
+        return {"ok": False, "error": f"未找到角色：{role_id}"}
+    if role.get("archived"):
+        return {"ok": False, "error": "已归档角色只读，不能新建文档"}
+    spec = MODULE_DEFAULTS.get(str(module_key or "").strip())
+    if not spec:
+        return {"ok": False, "error": f"不支持的模块类型：{module_key}"}
+    rel_path, tpl_key = spec
+    target = _safe_resolve_child(real_dir, rel_path)
+    if not target:
+        return {"ok": False, "error": "非法路径"}
+    if not target.exists():
+        target.parent.mkdir(parents=True, exist_ok=True)
+        name = role["name"]
+        if tpl_key:
+            content = _read_template(tpl_key).replace("<角色名>", name)
+        elif module_key == "user_profile":
+            content = f"# 个人配置（{name}）\n\n> 仅存放本机目录、账号与个人偏好，团队共享时不打包。\n\n- 常用参考目录：\n- 默认产出目录：\n- 个人补充约定：\n"
+        elif module_key == "capabilities":
+            content = f"# 能力清单（{name}）\n\n## 可调用技能\n\n- （按需填写该角色常用的技能与工具）\n\n## 协作边界\n\n- 只处理本职责范围内的问题，越界事项先询问主人。\n"
+        elif module_key == "repo_plug":
+            content = json.dumps(
+                {
+                    "name": name,
+                    "kind": "role-shell",
+                    "upstream": "",
+                    "local_clone": "",
+                    "sync_command": "git pull --ff-only",
+                },
+                ensure_ascii=False,
+                indent=2,
+            ) + "\n"
+        elif module_key == "coupling":
+            content = f"# 本地工作间嵌入规则（{name}）\n\n## 产出落盘位置\n\n- 默认输出目录：\n\n## 汇报格式\n\n- 结论先行，附产物路径与下一步待确认项。\n"
+        else:
+            content = f"# {name}\n\n"
+        target.write_text(content, encoding="utf-8")
+    return {
+        "ok": True,
+        "role_id": role_id,
+        "path": rel_path,
+        "content": target.read_text(encoding="utf-8", errors="replace"),
+    }
+
+
 def append_wish(role_id: str, content: str, severity: str = "normal") -> dict[str, Any]:
     role, real_dir = _find_role_entry(role_id)
     if not role or not real_dir:

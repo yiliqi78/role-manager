@@ -8,6 +8,38 @@
     { id: 'night', label: '暗夜' },
   ];
 
+  const NATIVE_MODULES = [
+    { key: 'identity', label: '总入口', path: 'identity.md', desc: '唤醒方式、开工顺序、权限分级与常量变量边界' },
+    { key: 'soul', label: '灵魂', path: 'SOUL.md', desc: '站位、价值排序、真实好例子与明确不做的事' },
+    { key: 'memory', label: '长期记忆', path: 'MEMORY.md', desc: '跨任务复用的结论与偏好（上限 15 KB）' },
+    { key: 'wish', label: '意见本', path: 'WISH.md', desc: '记录使用反馈与踩坑，攒够条数确认后改规则' },
+    { key: 'user_profile', label: '个人配置', path: 'user-profile.md', desc: '本机路径、账号与个人偏好（共享时不打包）' },
+    { key: 'capabilities', label: '能力清单', path: 'capabilities.md', desc: '可调用技能、工具与协作边界' },
+    { key: 'slots', label: '外挂配件', path: 'slots/_清单.md', desc: '外挂资料指路、技能命令、视觉或飞书群配置' },
+    { key: 'eval', label: '测试包', path: 'eval/README.md', desc: '历史真题核对表与改规则后的盲选验货题' },
+  ];
+
+  const SHELL_MODULES = [
+    { key: 'identity', label: '总入口', path: 'identity.md', desc: '外部仓库轻外壳的唤醒方式、开工顺序与边界' },
+    { key: 'repo_plug', label: '仓库接驳', path: 'repo-plug.json', desc: '上游 GitHub 仓库地址、本地路径与同步命令' },
+    { key: 'coupling', label: '嵌入规则', path: 'harness-coupling.md', desc: '定义外部仓库产出放哪、怎么命名与汇报格式' },
+    { key: 'user_profile', label: '个人配置', path: 'user-profile.md', desc: '本机路径与个人偏好（共享时不打包）' },
+  ];
+
+  const EXTRA_LABELS = {
+    'readme.md': '说明文档',
+    'version.json': '版本记录',
+    'agent.md': '调度说明',
+    'agents.md': '入口规则',
+    'user.md': '用户画像',
+    'persona.json': '人设配置',
+    'slots/context.md': '资料指路',
+    'slots/skills.md': '专用技能',
+    'slots/visual.md': '视觉规范',
+    'slots/feishu-bot.md': '飞书群协作',
+    'runtime/readme.md': '运行清单',
+  };
+
   const DOC_HINTS = {
     'identity.md': '角色总入口：定义唤醒方式、开工读取顺序、权限分级与常量变量边界',
     'soul.md': '角色灵魂：定义站位、价值排序、真实好例子、汇报格式与明确不做的事',
@@ -77,6 +109,161 @@
     return '';
   }
 
+  function fileChineseLabel(relPath) {
+    const low = String(relPath || '').toLowerCase();
+    for (const m of NATIVE_MODULES.concat(SHELL_MODULES)) {
+      if (m.path.toLowerCase() === low) return m.label;
+    }
+    if (EXTRA_LABELS[low]) return EXTRA_LABELS[low];
+    const base = String(relPath || '').split('/').pop() || relPath;
+    if (EXTRA_LABELS[base.toLowerCase()]) return EXTRA_LABELS[base.toLowerCase()];
+    return base.replace(/\.(md|json)$/i, '');
+  }
+
+  function renderInlineMd(text) {
+    let s = esc(text);
+    const codes = [];
+    s = s.replace(/`([^`]+)`/g, (_m, c) => {
+      codes.push(`<code>${c}</code>`);
+      return `\u0000C${codes.length - 1}\u0000`;
+    });
+    s = s.replace(/\[([^\]]+)\]\(([^)]+)\)/g, (_m, lbl, href) => {
+      if (/^https?:\/\//i.test(href)) {
+        return `<a href="${href}" target="_blank" rel="noopener noreferrer">${lbl}</a>`;
+      }
+      return `<span>${lbl}</span>`;
+    });
+    s = s.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+    s = s.replace(/(^|[^*])\*([^*]+)\*(?!\*)/g, '$1<em>$2</em>');
+    s = s.replace(/\u0000C(\d+)\u0000/g, (_m, i) => codes[Number(i)] || '');
+    return s;
+  }
+
+  function renderMarkdown(raw, relPath = '') {
+    const text = String(raw || '');
+    if (String(relPath || '').toLowerCase().endsWith('.json')) {
+      let pretty = text;
+      try { pretty = JSON.stringify(JSON.parse(text), null, 2); } catch {}
+      return `<pre><code>${esc(pretty)}</code></pre>`;
+    }
+    const lines = text.replace(/\r\n/g, '\n').split('\n');
+    const out = [];
+    let i = 0;
+
+    while (i < lines.length) {
+      const line = lines[i];
+      const trim = line.trim();
+
+      if (!trim) { i++; continue; }
+
+      // Fenced code block
+      if (trim.startsWith('```')) {
+        const buf = [];
+        i++;
+        while (i < lines.length && !lines[i].trim().startsWith('```')) {
+          buf.push(lines[i]);
+          i++;
+        }
+        if (i < lines.length) i++;
+        out.push(`<pre><code>${esc(buf.join('\n'))}</code></pre>`);
+        continue;
+      }
+
+      // Horizontal rule
+      if (/^(-{3,}|\*{3,}|_{3,})$/.test(trim)) {
+        out.push('<hr />');
+        i++;
+        continue;
+      }
+
+      // Headings
+      const hm = /^(#{1,4})\s+(.+)$/.exec(trim);
+      if (hm) {
+        const lvl = hm[1].length;
+        out.push(`<h${lvl}>${renderInlineMd(hm[2])}</h${lvl}>`);
+        i++;
+        continue;
+      }
+
+      // Blockquote
+      if (trim.startsWith('>')) {
+        const q = [];
+        while (i < lines.length && lines[i].trim().startsWith('>')) {
+          q.push(lines[i].trim().replace(/^>\s?/, ''));
+          i++;
+        }
+        out.push(`<blockquote>${q.map((l) => `<p>${renderInlineMd(l)}</p>`).join('')}</blockquote>`);
+        continue;
+      }
+
+      // Table
+      if (trim.startsWith('|') && i + 1 < lines.length && /^\|[\s:|-]+\|?$/.test(lines[i + 1].trim())) {
+        const parseRow = (r) => r.trim().replace(/^\||\|$/g, '').split('|').map((c) => c.trim());
+        const head = parseRow(lines[i]);
+        i += 2;
+        const rows = [];
+        while (i < lines.length && lines[i].trim().startsWith('|')) {
+          rows.push(parseRow(lines[i]));
+          i++;
+        }
+        out.push(
+          `<table><thead><tr>${head.map((c) => `<th>${renderInlineMd(c)}</th>`).join('')}</tr></thead>` +
+          `<tbody>${rows.map((r) => `<tr>${r.map((c) => `<td>${renderInlineMd(c)}</td>`).join('')}</tr>`).join('')}</tbody></table>`
+        );
+        continue;
+      }
+
+      // Unordered / checklist
+      if (/^[-*+]\s+/.test(trim)) {
+        const items = [];
+        while (i < lines.length && /^[-*+]\s+/.test(lines[i].trim())) {
+          const itemTxt = lines[i].trim().replace(/^[-*+]\s+/, '');
+          const chk = /^\[([ xX])\]\s*(.*)$/.exec(itemTxt);
+          if (chk) {
+            const done = chk[1].toLowerCase() === 'x';
+            items.push(`<li class="rm-todo"><span class="rm-chk ${done ? 'done' : ''}">${done ? '✓' : ''}</span><span>${renderInlineMd(chk[2])}</span></li>`);
+          } else {
+            items.push(`<li>${renderInlineMd(itemTxt)}</li>`);
+          }
+          i++;
+        }
+        out.push(`<ul>${items.join('')}</ul>`);
+        continue;
+      }
+
+      // Ordered list
+      if (/^\d+\.\s+/.test(trim)) {
+        const items = [];
+        while (i < lines.length && /^\d+\.\s+/.test(lines[i].trim())) {
+          items.push(`<li>${renderInlineMd(lines[i].trim().replace(/^\d+\.\s+/, ''))}</li>`);
+          i++;
+        }
+        out.push(`<ol>${items.join('')}</ol>`);
+        continue;
+      }
+
+      // Paragraph
+      const p = [];
+      while (
+        i < lines.length &&
+        lines[i].trim() &&
+        !lines[i].trim().startsWith('#') &&
+        !lines[i].trim().startsWith('>') &&
+        !lines[i].trim().startsWith('```') &&
+        !lines[i].trim().startsWith('|') &&
+        !/^[-*+]\s+/.test(lines[i].trim()) &&
+        !/^\d+\.\s+/.test(lines[i].trim()) &&
+        !/^(-{3,}|\*{3,}|_{3,})$/.test(lines[i].trim())
+      ) {
+        p.push(lines[i].trim());
+        i++;
+      }
+      out.push(`<p>${renderInlineMd(p.join('<br />'))}</p>`);
+    }
+
+    return out.join('\n') || '<p style="color:var(--fg3);">（空文档）</p>';
+  }
+
   function defaultDraft() {
     return {
       step: 1,
@@ -130,6 +317,7 @@
       activeFile: '',
       fileContent: '',
       fileDirty: false,
+      editMode: false,
       showWishInput: false,
       wishText: '',
       wishSeverity: 'normal',
@@ -241,6 +429,7 @@
     async function loadDetail(roleId) {
       state.selectedId = roleId;
       state.fileDirty = false;
+      state.editMode = false;
       state.showWishInput = false;
       state.openMenu = '';
       const res = await rpc('role_detail', { id: roleId });
@@ -254,7 +443,7 @@
       render();
     }
 
-    async function openFile(relPath) {
+    async function openFile(relPath, enterEdit = false) {
       if (!state.selectedId) return;
       const res = await rpc('role_file_read', { id: state.selectedId, path: relPath });
       if (!res?.ok) {
@@ -264,6 +453,24 @@
       state.activeFile = relPath;
       state.fileContent = res.content || '';
       state.fileDirty = false;
+      state.editMode = Boolean(enterEdit);
+      render();
+    }
+
+    async function initAndOpenModule(moduleKey) {
+      if (!state.selectedId) return;
+      const res = await rpc('role_init_module', { id: state.selectedId, module: moduleKey });
+      if (!res?.ok) {
+        toast(res?.error || '新建模块文档失败');
+        return;
+      }
+      toast(`已创建 ${res.path}`);
+      const detailRes = await rpc('role_detail', { id: state.selectedId });
+      if (detailRes?.ok) state.detail = detailRes;
+      state.activeFile = res.path;
+      state.fileContent = res.content || '';
+      state.fileDirty = false;
+      state.editMode = true;
       render();
     }
 
@@ -628,17 +835,12 @@
       }
       const r = state.detail.role;
       const files = state.detail.files || [];
-      const compLabels = [
-        ['identity', 'identity'],
-        ['soul', 'SOUL'],
-        ['memory', 'MEMORY'],
-        ['wish', 'WISH'],
-        ['slots', 'slots/'],
-        ['runtime', 'runtime/'],
-        ['eval', 'eval/'],
-        ['user_profile', 'user-profile'],
-      ];
-      const activeTip = fileTooltip(state.activeFile);
+      const modules = r.kind === 'shell' ? SHELL_MODULES : NATIVE_MODULES;
+      const fileMap = new Map(files.map((f) => [f.path.toLowerCase(), f]));
+      const stdPaths = new Set(modules.map((m) => m.path.toLowerCase()));
+      const extraFiles = files.filter((f) => !stdPaths.has(f.path.toLowerCase()));
+      const activeIsExtra = extraFiles.some((f) => f.path === state.activeFile);
+      const activeChinese = fileChineseLabel(state.activeFile);
 
       return `
         <div class="rm-pane" data-scroll-key="detail">
@@ -690,38 +892,81 @@
             </div>
           ` : ''}
 
-          <div class="rm-stats">
-            ${compLabels.map(([k, lbl]) => `
-              <span class="rm-badge ${r.components?.[k] ? 'on' : 'off'}">${r.components?.[k] ? '✓' : '·'} ${lbl}</span>
-            `).join('')}
-            ${r.components?.memory ? `
-              <div class="rm-membar">
-                <span>记忆 ${r.memory_kb} / 15 KB</span>
-                <div class="rm-bar-track"><div class="rm-bar-fill ${r.memory_pct > 100 ? 'over' : ''}" style="width:${Math.min(100, r.memory_pct)}%"></div></div>
+          <div class="rm-doc-nav">
+            <div class="rm-doc-tabs">
+              ${modules.map((m) => {
+                const found = fileMap.get(m.path.toLowerCase());
+                const isActive = found && state.activeFile.toLowerCase() === found.path.toLowerCase();
+                if (found) {
+                  const tip = `${found.path} · ${m.desc}`;
+                  const showWarnDot = m.key === 'memory' && r.memory_pct > 100;
+                  return `
+                    <button type="button" class="rm-mtab ${isActive ? 'active' : ''}" data-file="${esc(found.path)}" data-tip="${esc(tip)}">
+                      ${esc(m.label)}${showWarnDot ? '<span class="rm-mtab-dot"></span>' : ''}
+                    </button>
+                  `;
+                }
+                if (r.archived) return '';
+                const tip = `尚未创建 ${m.path}，点击立即新建并编辑（${m.desc}）`;
+                return `
+                  <button type="button" class="rm-mtab missing" data-init-module="${esc(m.key)}" data-tip="${esc(tip)}">
+                    + ${esc(m.label)}
+                  </button>
+                `;
+              }).join('')}
+            </div>
+            ${extraFiles.length ? `
+              <div class="rm-menu-wrap" style="flex:none;">
+                <button type="button" class="rm-mtab ${activeIsExtra ? 'active' : ''}" data-toggle-menu="extra_files">
+                  ${activeIsExtra ? esc(activeChinese) : `其他 (${extraFiles.length})`} ▾
+                </button>
+                ${state.openMenu === 'extra_files' ? `
+                  <div class="rm-menu" style="max-height:280px;overflow-y:auto;">
+                    ${extraFiles.map((f) => {
+                      const lbl = fileChineseLabel(f.path);
+                      const tip = `${f.path}${fileTooltip(f.path) ? ` · ${fileTooltip(f.path)}` : ''}`;
+                      return `
+                        <button type="button" class="rm-menu-item" data-file="${esc(f.path)}" data-tip="${esc(tip)}">
+                          <span>${esc(lbl)}</span>
+                          <span class="rm-menu-sub">${esc(f.path)}</span>
+                        </button>
+                      `;
+                    }).join('')}
+                  </div>
+                ` : ''}
               </div>
             ` : ''}
-            ${r.components?.wish ? `<span class="rm-badge on">意见本 ${r.wish?.open || 0} 条待处理</span>` : ''}
           </div>
 
-          <div class="rm-file-tabs">
-            ${files.map((f) => {
-              const tip = fileTooltip(f.path);
-              return `
-                <button type="button" class="rm-ftab ${state.activeFile === f.path ? 'active' : ''}" data-file="${esc(f.path)}" ${tip ? `data-tip="${esc(tip)}"` : ''}>
-                  ${esc(f.path)} <span style="opacity:.6;font-size:10.5px;">${f.kb}K</span>
-                </button>
-              `;
-            }).join('')}
-          </div>
-
-          <div class="rm-editor-wrap">
-            <div class="rm-editor-bar">
-              <span>${esc(state.activeFile || '未选择文件')}${activeTip ? ` · ${esc(activeTip)}` : ''}${state.fileDirty ? ' · 未保存' : ''}</span>
-              ${!r.archived && state.activeFile ? `
-                <button type="button" class="rm-btn primary sm" data-action="save_file" ${state.fileDirty ? '' : 'disabled'}>保存修改 (⌘S)</button>
-              ` : ''}
+          <div class="rm-doc-card">
+            <div class="rm-doc-bar">
+              <div class="rm-doc-bar-l">
+                <span class="rm-doc-name">${esc(activeChinese || '未选择文档')}</span>
+                <span class="rm-doc-path">${esc(state.activeFile || '')}</span>
+                ${state.activeFile === 'MEMORY.md' ? `
+                  <span class="rm-membar">
+                    <span>${r.memory_kb} / 15 KB</span>
+                    <span class="rm-bar-track"><span class="rm-bar-fill ${r.memory_pct > 100 ? 'over' : ''}" style="width:${Math.min(100, r.memory_pct)}%"></span></span>
+                  </span>
+                ` : ''}
+                ${state.fileDirty ? '<span class="rm-pill warn">未保存</span>' : ''}
+              </div>
+              <div class="rm-doc-bar-r">
+                ${!r.archived && state.activeFile ? (
+                  state.editMode ? `
+                    <button type="button" class="rm-btn ghost sm" data-action="toggle_edit">预览</button>
+                    <button type="button" class="rm-btn primary sm" data-action="save_file" ${state.fileDirty ? '' : 'disabled'}>保存 (⌘S)</button>
+                  ` : `
+                    <button type="button" class="rm-btn sm" data-action="toggle_edit">编辑</button>
+                  `
+                ) : ''}
+              </div>
             </div>
-            <textarea class="rm-editor" data-editor="1" ${r.archived ? 'readonly' : ''} spellcheck="false">${esc(state.fileContent)}</textarea>
+            ${state.editMode && !r.archived ? `
+              <textarea class="rm-editor" data-editor="1" spellcheck="false">${esc(state.fileContent)}</textarea>
+            ` : `
+              <div class="rm-md">${renderMarkdown(state.fileContent, state.activeFile)}</div>
+            `}
           </div>
         </div>
       `;
@@ -815,7 +1060,7 @@
         return;
       }
 
-      const target = e.target.closest('button, [data-action], [data-role], [data-filter], [data-file], [data-wkind], [data-wstep], [data-skin-pick]');
+      const target = e.target.closest('button, [data-action], [data-role], [data-filter], [data-file], [data-init-module], [data-wkind], [data-wstep], [data-skin-pick]');
       if (!target) {
         if (state.openMenu) {
           state.openMenu = '';
@@ -845,6 +1090,10 @@
       }
       if (target.hasAttribute('data-file')) {
         await openFile(target.getAttribute('data-file'));
+        return;
+      }
+      if (target.hasAttribute('data-init-module')) {
+        await initAndOpenModule(target.getAttribute('data-init-module'));
         return;
       }
       if (target.hasAttribute('data-wkind')) {
@@ -891,6 +1140,9 @@
         } else {
           toast(res?.error || '保存配置失败');
         }
+      } else if (action === 'toggle_edit') {
+        state.editMode = !state.editMode;
+        render();
       } else if (action === 'save_file') {
         await saveCurrentFile();
       } else if (action === 'toggle_wish') {

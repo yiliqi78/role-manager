@@ -33,6 +33,8 @@
         return api('GET', `/api/roles/${encodeURIComponent(payload.id || '')}/file?path=${encodeURIComponent(payload.path || '')}`);
       case 'role_file_write':
         return api('PUT', `/api/roles/${encodeURIComponent(payload.id || '')}/file`, payload);
+      case 'role_init_module':
+        return api('POST', `/api/roles/${encodeURIComponent(payload.id || '')}/init-module`, payload);
       case 'role_wish_add':
         return api('POST', `/api/roles/${encodeURIComponent(payload.id || '')}/wish`, payload);
       case 'role_create':

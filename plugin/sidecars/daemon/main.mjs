@@ -162,6 +162,13 @@ async function handleRpc(action, payload = {}) {
         null,
         { path: payload.path || '', content: payload.content ?? '' },
       );
+    case 'role_init_module':
+      return callCore(
+        'POST',
+        `/api/roles/${encodeURIComponent(String(payload.id || ''))}/init-module`,
+        null,
+        { module: payload.module || '' },
+      );
     case 'role_wish_add':
       return callCore(
         'POST',
